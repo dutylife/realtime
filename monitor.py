@@ -60,10 +60,9 @@ def send_telegram(message):
             print(f"❌ 發送給 {chat_id} 失敗: {e}")
 
 def main():
-    print("🚀 啟動盤中大範圍掃描 (股價分級過濾版)...")
+    print("🚀 啟動盤中大範圍掃描 (大戶金額主力邏輯版)...")
     tickers = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
     try:
-        # 批次下載這 150 多檔股票的報價
         data = yf.download(tickers, period="1d", interval="1m", group_by='ticker', progress=False)
         alerts = []
         for code, name in WATCH_STOCKS.items():
@@ -81,23 +80,16 @@ def main():
             
             if open_price == 0: 
                 continue
+            
             percent_change = ((current_price - open_price) / open_price) * 100
             
-            # 依據股價動態設定大戶過濾門檻
-            if current_price >= 500:
-                target_volume = 500    
-            elif current_price >= 200:
-                target_volume = 1000   
-            elif current_price >= 100:
-                target_volume = 1500   
-            elif current_price >= 50:
-                target_volume = 2500   
-            else:
-                target_volume = 4000   
+            # 直接計算實際成交金額(億)
+            turnover_billion = (current_price * volume_lots * 1000) / 100000000
             
-            # 實戰發動條件：漲幅 >= 4% 且量大於分級門檻
-            if percent_change >= 4.0 and volume_lots >= target_volume:
-                turnover_billion = (current_price * volume_lots * 1000) / 100000000
+            # --------------------------------------------------------
+            # 實戰發動條件：漲幅 >= 4% 且 盤中成交金額 >= 2億元
+            # --------------------------------------------------------
+            if percent_change >= 4.0 and turnover_billion >= 2.0:
                 
                 alerts.append(
                     f"<b>{code} {name}</b>\n"
