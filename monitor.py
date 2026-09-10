@@ -6,7 +6,7 @@ import yfinance as yf
 TOKEN = os.getenv('TELEGRAM_TOKEN')
 CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID').split(',')
 
-# 你的終極自選股名單 (已去重並格式化)
+# 你的終極自選股名單
 WATCH_STOCKS = {
     '5655': '健喬', '3338': '泰碩', '6805': '富世達', '3034': '聯詠', '6435': '大中',
     '6230': '尼得科超眾', '3483': '力致', '8261': '富森', '8255': '朋程', '1815': '富陶',
@@ -60,7 +60,7 @@ def send_telegram(message):
             print(f"❌ 發送給 {chat_id} 失敗: {e}")
 
 def main():
-    print("🚀 啟動盤中大範圍掃描 (大戶金額主力邏輯版)...")
+    print("🚀 啟動盤中大範圍掃描 (主力金額過濾 + 防洗頻版)...")
     tickers = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
     try:
         data = yf.download(tickers, period="1d", interval="1m", group_by='ticker', progress=False)
@@ -74,6 +74,7 @@ def main():
             if df.empty: 
                 continue
             
+            # --- 現在的狀態 ---
             current_price = float(df['Close'].iloc[-1])
             open_price = float(df['Open'].iloc[0])
             volume_lots = int(df['Volume'].sum() / 1000)
@@ -82,25 +83,38 @@ def main():
                 continue
             
             percent_change = ((current_price - open_price) / open_price) * 100
-            
-            # 直接計算實際成交金額(億)
             turnover_billion = (current_price * volume_lots * 1000) / 100000000
             
-            # --------------------------------------------------------
-            # 實戰發動條件：漲幅 >= 4% 且 盤中成交金額 >= 2億元
-            # --------------------------------------------------------
-            if percent_change >= 4.0 and turnover_billion >= 2.0:
+            # 判斷現在是否達標 (漲幅 >= 4% 且 金額 >= 2億)
+            current_triggered = (percent_change >= 4.0 and turnover_billion >= 2.0)
+            
+            # --- 歷史防洗頻機制 (時光機：檢查 5 分鐘前是否已經達標了？) ---
+            past_triggered = False
+            if len(df) > 5:
+                past_df = df.iloc[:-5] # 砍掉最後 5 根 K 棒，回到 5 分鐘前
+                past_price = float(past_df['Close'].iloc[-1])
+                past_vol_lots = int(past_df['Volume'].sum() / 1000)
+                past_pct = ((past_price - open_price) / open_price) * 100
+                past_turnover = (past_price * past_vol_lots * 1000) / 100000000
                 
+                # 如果 5 分鐘前就已經大於 4% 且超過 2億，代表之前報過了
+                if past_pct >= 4.0 and past_turnover >= 2.0:
+                    past_triggered = True
+
+            # --------------------------------------------------------
+            # 只有在「現在達標」且「5分鐘前未達標」的情況下，才發送通知
+            # --------------------------------------------------------
+            if current_triggered and not past_triggered:
                 alerts.append(
-                    f"<b>{code} {name}</b>\n"
+                    f"<b>{code} {name}</b> 🌟突破觸發\n"
                     f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>+{percent_change:.2f}%</code>\n"
                     f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>"
                 )
                 
         if alerts:
-            send_telegram("🚨 <b>盤中大戶點火監控</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
+            send_telegram("🚨 <b>盤中大戶點火 (新發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
         else:
-            print("目前沒有符合強勢爆量條件的股票。")
+            print("目前沒有「新發動」的強勢股。")
             
     except Exception as e:
         print(f"掃描錯誤: {e}")
