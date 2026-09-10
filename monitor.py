@@ -57,10 +57,10 @@ def send_telegram(message):
         try:
             requests.post(url, data=payload, timeout=10)
         except Exception as e:
-            print(f"❌ 發送給 {chat_id} 失敗: {e}")
+            pass
 
 def main():
-    print("🚀 啟動盤中大範圍掃描 (主力金額過濾 + 防洗頻版)...")
+    print("🚀 啟動雙核掃描 (突破點火 + 洗盤V轉)...")
     tickers = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
     try:
         data = yf.download(tickers, period="1d", interval="1m", group_by='ticker', progress=False)
@@ -74,47 +74,70 @@ def main():
             if df.empty: 
                 continue
             
-            # --- 現在的狀態 ---
+            # --- 取得盤中各種價格 ---
             current_price = float(df['Close'].iloc[-1])
             open_price = float(df['Open'].iloc[0])
+            intraday_low = float(df['Low'].min()) # 抓出盤中最低點
             volume_lots = int(df['Volume'].sum() / 1000)
             
-            if open_price == 0: 
+            if open_price == 0 or intraday_low == 0: 
                 continue
             
+            # 漲跌幅與金額計算
             percent_change = ((current_price - open_price) / open_price) * 100
             turnover_billion = (current_price * volume_lots * 1000) / 100000000
             
-            # 判斷現在是否達標 (漲幅 >= 4% 且 金額 >= 2億)
-            current_triggered = (percent_change >= 4.0 and turnover_billion >= 2.0)
+            # 計算是否具有「破底翻」特徵
+            drop_from_open = ((intraday_low - open_price) / open_price) * 100 # 最深跌幅
+            rebound_from_low = ((current_price - intraday_low) / intraday_low) * 100 # 從最低點反彈幅度
             
-            # --- 歷史防洗頻機制 (時光機：檢查 5 分鐘前是否已經達標了？) ---
-            past_triggered = False
-            if len(df) > 5:
-                past_df = df.iloc[:-5] # 砍掉最後 5 根 K 棒，回到 5 分鐘前
-                past_price = float(past_df['Close'].iloc[-1])
-                past_vol_lots = int(past_df['Volume'].sum() / 1000)
-                past_pct = ((past_price - open_price) / open_price) * 100
-                past_turnover = (past_price * past_vol_lots * 1000) / 100000000
+            # ==========================================
+            # 策略一：強勢突破 (漲幅 >= 4% 且 金額 >= 2億)
+            # ==========================================
+            strategy_1_now = (percent_change >= 4.0 and turnover_billion >= 2.0)
+            
+            # ==========================================
+            # 策略二：洗盤V轉 (早盤跌破2%，隨後反彈超過2.5%，且金額>=1.5億)
+            # ==========================================
+            strategy_2_now = (drop_from_open <= -2.0 and rebound_from_low >= 2.5 and turnover_billion >= 1.5)
+            
+            # 只要觸發任一策略，就進入防洗頻判斷
+            if strategy_1_now or strategy_2_now:
+                past_triggered = False
                 
-                # 如果 5 分鐘前就已經大於 4% 且超過 2億，代表之前報過了
-                if past_pct >= 4.0 and past_turnover >= 2.0:
-                    past_triggered = True
+                # --- 時光機防洗頻 (回頭看5分鐘前是否已經發動) ---
+                if len(df) > 5:
+                    past_df = df.iloc[:-5]
+                    past_price = float(past_df['Close'].iloc[-1])
+                    past_vol_lots = int(past_df['Volume'].sum() / 1000)
+                    past_low = float(past_df['Low'].min())
+                    
+                    past_pct = ((past_price - open_price) / open_price) * 100
+                    past_turnover = (past_price * past_vol_lots * 1000) / 100000000
+                    past_drop = ((past_low - open_price) / open_price) * 100
+                    past_rebound = ((past_price - past_low) / past_low) * 100
+                    
+                    past_strat_1 = (past_pct >= 4.0 and past_turnover >= 2.0)
+                    past_strat_2 = (past_drop <= -2.0 and past_rebound >= 2.5 and past_turnover >= 1.5)
+                    
+                    if past_strat_1 or past_strat_2:
+                        past_triggered = True
 
-            # --------------------------------------------------------
-            # 只有在「現在達標」且「5分鐘前未達標」的情況下，才發送通知
-            # --------------------------------------------------------
-            if current_triggered and not past_triggered:
-                alerts.append(
-                    f"<b>{code} {name}</b> 🌟突破觸發\n"
-                    f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>+{percent_change:.2f}%</code>\n"
-                    f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>"
-                )
+                # 如果5分鐘前沒觸發，現在觸發了，就發送警報！
+                if not past_triggered:
+                    # 判斷是哪一種策略觸發的，給予不同的標籤
+                    signal_type = "🔥強勢突破" if strategy_1_now else "🪝V轉抄底"
+                    
+                    alerts.append(
+                        f"<b>{code} {name}</b> {signal_type}\n"
+                        f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
+                        f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>"
+                    )
                 
         if alerts:
-            send_telegram("🚨 <b>盤中大戶點火 (新發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
+            send_telegram("🚨 <b>盤中大戶監控 (新發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
         else:
-            print("目前沒有「新發動」的強勢股。")
+            print("目前無新發動或V轉的股票。")
             
     except Exception as e:
         print(f"掃描錯誤: {e}")
