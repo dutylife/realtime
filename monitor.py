@@ -2,11 +2,13 @@ import os
 import requests
 import pandas as pd
 import yfinance as yf
+import warnings
+warnings.filterwarnings("ignore") # 隱藏 yfinance 的煩人警告
 
 TOKEN = os.getenv('TELEGRAM_TOKEN')
 CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID').split(',')
 
-# 台股市值前500監控池 (已去重格式化)
+# 台股市值前500監控池
 WATCH_STOCKS = {
     '1101': '台泥', '1102': '亞泥', '1103': '嘉泥', '1104': '環泥', '1108': '幸福',
     '1109': '信大', '1110': '東泥', '1201': '味全', '1203': '味王', '1210': '大成',
@@ -154,85 +156,97 @@ def send_telegram(message):
         payload = {'chat_id': chat_id, 'text': message, 'parse_mode': 'HTML'}
         try:
             requests.post(url, data=payload, timeout=10)
-        except Exception as e:
+        except Exception:
             pass
 
 def main():
-    print("🚀 啟動雙核掃描 (突破點火 + 洗盤V轉)...")
-    tickers = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
+    print("🚀 啟動雙核掃描 (自動辨識上市/上櫃通道)...")
     
-    # 批次切分下載，避免被 Yahoo Finance 阻擋 (每次抓 100 檔)
-    chunk_size = 100
-    all_data = pd.DataFrame()
-    try:
-        data = yf.download(tickers, period="1d", interval="1m", group_by='ticker', progress=False)
-        alerts = []
-        for code, name in WATCH_STOCKS.items():
-            ticker = f"{code}.TW"
-            if ticker not in data or data[ticker].empty: 
-                continue
-            
-            df = data[ticker].dropna()
-            if df.empty: 
-                continue
-            
-            # --- 取得盤中各種價格 ---
-            current_price = float(df['Close'].iloc[-1])
-            open_price = float(df['Open'].iloc[0])
-            intraday_low = float(df['Low'].min())
-            volume_lots = int(df['Volume'].sum() / 1000)
-            
-            if open_price == 0 or intraday_low == 0: 
-                continue
-            
-            percent_change = ((current_price - open_price) / open_price) * 100
-            turnover_billion = (current_price * volume_lots * 1000) / 100000000
-            
-            drop_from_open = ((intraday_low - open_price) / open_price) * 100
-            rebound_from_low = ((current_price - intraday_low) / intraday_low) * 100
-            
-            # 策略一：強勢突破 (漲幅 >= 4% 且 金額 >= 2億)
-            strategy_1_now = (percent_change >= 4.0 and turnover_billion >= 2.0)
-            
-            # 策略二：洗盤V轉 (早盤跌破2%，反彈超過2.5%，且金額>=1.5億)
-            strategy_2_now = (drop_from_open <= -2.0 and rebound_from_low >= 2.5 and turnover_billion >= 1.5)
-            
-            if strategy_1_now or strategy_2_now:
-                past_triggered = False
-                
-                # 時光機防洗頻 (回頭看5分鐘前)
-                if len(df) > 5:
-                    past_df = df.iloc[:-5]
-                    past_price = float(past_df['Close'].iloc[-1])
-                    past_vol_lots = int(past_df['Volume'].sum() / 1000)
-                    past_low = float(past_df['Low'].min())
-                    
-                    past_pct = ((past_price - open_price) / open_price) * 100
-                    past_turnover = (past_price * past_vol_lots * 1000) / 100000000
-                    past_drop = ((past_low - open_price) / open_price) * 100
-                    past_rebound = ((past_price - past_low) / past_low) * 100
-                    
-                    past_strat_1 = (past_pct >= 4.0 and past_turnover >= 2.0)
-                    past_strat_2 = (past_drop <= -2.0 and past_rebound >= 2.5 and past_turnover >= 1.5)
-                    
-                    if past_strat_1 or past_strat_2:
-                        past_triggered = True
-
-                if not past_triggered:
-                    signal_type = "🔥強勢突破" if strategy_1_now else "🪝V轉抄底"
-                    alerts.append(
-                        f"<b>{code} {name}</b> {signal_type}\n"
-                        f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
-                        f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>"
-                    )
-                
-        if alerts:
-            send_telegram("🚨 <b>盤中大戶監控 (新發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
+    # --- 階段一：預設抓取上市 (.TW) ---
+    tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
+    data_tw = yf.download(tickers_tw, period="1d", interval="1m", group_by='ticker', progress=False)
+    
+    valid_data = {}
+    missing_codes = []
+    
+    # 過濾上市成功取得的資料
+    for code in WATCH_STOCKS.keys():
+        ticker_tw = f"{code}.TW"
+        if ticker_tw in data_tw and not data_tw[ticker_tw].empty:
+            valid_data[code] = data_tw[ticker_tw].dropna()
         else:
-            print("目前無新發動或V轉的股票。")
+            missing_codes.append(code) # 找不到的加入候補名單
             
-    except Exception as e:
-        print(f"掃描錯誤: {e}")
+    # --- 階段二：找不到的改抓上櫃 (.TWO) ---
+    if missing_codes:
+        tickers_two = [f"{code}.TWO" for code in missing_codes]
+        data_two = yf.download(tickers_two, period="1d", interval="1m", group_by='ticker', progress=False)
+        
+        for code in missing_codes:
+            ticker_two = f"{code}.TWO"
+            if ticker_two in data_two and not data_two[ticker_two].empty:
+                valid_data[code] = data_two[ticker_two].dropna()
+
+    alerts = []
+    
+    # 針對成功取得資料的股票進行雙策略掃描
+    for code, df in valid_data.items():
+        name = WATCH_STOCKS[code]
+        if df.empty: 
+            continue
+        
+        current_price = float(df['Close'].iloc[-1])
+        open_price = float(df['Open'].iloc[0])
+        intraday_low = float(df['Low'].min())
+        volume_lots = int(df['Volume'].sum() / 1000)
+        
+        if open_price == 0 or intraday_low == 0: 
+            continue
+        
+        percent_change = ((current_price - open_price) / open_price) * 100
+        turnover_billion = (current_price * volume_lots * 1000) / 100000000
+        
+        drop_from_open = ((intraday_low - open_price) / open_price) * 100
+        rebound_from_low = ((current_price - intraday_low) / intraday_low) * 100
+        
+        # 策略一：強勢突破
+        strategy_1_now = (percent_change >= 4.0 and turnover_billion >= 2.0)
+        # 策略二：洗盤V轉
+        strategy_2_now = (drop_from_open <= -2.0 and rebound_from_low >= 2.5 and turnover_billion >= 1.5)
+        
+        if strategy_1_now or strategy_2_now:
+            past_triggered = False
+            
+            # 時光機防洗頻 (回頭看5分鐘前)
+            if len(df) > 5:
+                past_df = df.iloc[:-5]
+                past_price = float(past_df['Close'].iloc[-1])
+                past_vol_lots = int(past_df['Volume'].sum() / 1000)
+                past_low = float(past_df['Low'].min())
+                
+                past_pct = ((past_price - open_price) / open_price) * 100
+                past_turnover = (past_price * past_vol_lots * 1000) / 100000000
+                past_drop = ((past_low - open_price) / open_price) * 100
+                past_rebound = ((past_price - past_low) / past_low) * 100
+                
+                past_strat_1 = (past_pct >= 4.0 and past_turnover >= 2.0)
+                past_strat_2 = (past_drop <= -2.0 and past_rebound >= 2.5 and past_turnover >= 1.5)
+                
+                if past_strat_1 or past_strat_2:
+                    past_triggered = True
+
+            if not past_triggered:
+                signal_type = "🔥強勢突破" if strategy_1_now else "🪝V轉抄底"
+                alerts.append(
+                    f"<b>{code} {name}</b> {signal_type}\n"
+                    f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
+                    f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>"
+                )
+            
+    if alerts:
+        send_telegram("🚨 <b>盤中大戶監控 (新發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
+    else:
+        print("目前無新發動或V轉的股票。")
 
 if __name__ == '__main__':
     main()
