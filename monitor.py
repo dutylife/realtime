@@ -160,7 +160,7 @@ def send_telegram(message):
             pass
 
 def main():
-    print("🚀 啟動雙核掃描 (校正真實昨收價)...")
+    print("🚀 啟動雙核掃描 (V轉資金門檻降至0.5億)...")
     
     # 為了抓到昨收，把 period 改成 2d
     tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
@@ -191,7 +191,6 @@ def main():
         if df.empty: 
             continue
             
-        # 切割今天與昨天的資料
         today_date = df.index[-1].date()
         today_df = df[df.index.date == today_date]
         past_df = df[df.index.date < today_date]
@@ -199,9 +198,8 @@ def main():
         if today_df.empty:
             continue
             
-        # 以「昨收」為唯一基準點
         if past_df.empty:
-            prev_close = float(today_df['Open'].iloc[0]) # 找不到昨天資料才用今天開盤備用
+            prev_close = float(today_df['Open'].iloc[0])
         else:
             prev_close = float(past_df['Close'].iloc[-1])
             
@@ -212,22 +210,21 @@ def main():
         if prev_close == 0 or intraday_low == 0: 
             continue
         
-        # 真實漲跌幅算法
         percent_change = ((current_price - prev_close) / prev_close) * 100
         turnover_billion = (current_price * volume_lots * 1000) / 100000000
         
         drop_from_prev = ((intraday_low - prev_close) / prev_close) * 100
         rebound_from_low = ((current_price - intraday_low) / intraday_low) * 100
         
-        # 策略一：強勢突破 (今日漲幅 >= 4% 且 金額 >= 2億)
+        # 策略一：強勢突破 (漲幅 >= 4% 且 金額 >= 2億)
         strategy_1_now = (percent_change >= 4.0 and turnover_billion >= 2.0)
-        # 策略二：洗盤V轉 (盤中比昨收跌破2%，隨後拉起>2.5%，金額>=1.5億)
-        strategy_2_now = (drop_from_prev <= -2.0 and rebound_from_low >= 2.5 and turnover_billion >= 1.5)
+        
+        # 策略二：洗盤V轉 (盤中比昨收跌破2%，拉起>2.5%，金額降至>=0.5億)
+        strategy_2_now = (drop_from_prev <= -2.0 and rebound_from_low >= 2.5 and turnover_billion >= 0.5)
         
         if strategy_1_now or strategy_2_now:
             past_triggered = False
             
-            # 時光機防洗頻 (同樣改用昨收基準)
             if len(today_df) > 5:
                 past_5m_df = today_df.iloc[:-5]
                 past_price = float(past_5m_df['Close'].iloc[-1])
@@ -240,7 +237,8 @@ def main():
                 past_rebound = ((past_price - past_low) / past_low) * 100
                 
                 past_strat_1 = (past_pct >= 4.0 and past_turnover >= 2.0)
-                past_strat_2 = (past_drop <= -2.0 and past_rebound >= 2.5 and past_turnover >= 1.5)
+                # 這裡的防洗頻也要同步改為 0.5 億
+                past_strat_2 = (past_drop <= -2.0 and past_rebound >= 2.5 and past_turnover >= 0.5)
                 
                 if past_strat_1 or past_strat_2:
                     past_triggered = True
