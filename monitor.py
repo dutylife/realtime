@@ -1,12 +1,35 @@
 import os
+import csv
 import requests
 import pandas as pd
+import numpy as np
 import yfinance as yf
+from datetime import datetime
 import warnings
-warnings.filterwarnings("ignore")
+warnings.filterwarnings("ignore")  # 隱藏 yfinance 的煩人警告
 
 TOKEN = os.getenv('TELEGRAM_TOKEN')
 CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID').split(',')
+
+# ============ 參數設定 ============
+TOTAL_SESSION_MINUTES = 270          # 台股一天交易時間 9:00-13:30 = 270 分鐘
+BASE_TURNOVER_FULLDAY = 2.0          # 策略一：全天基準金額門檻(億)
+BASE_TURNOVER_FULLDAY_S2 = 1.5       # 策略二：全天基準金額門檻(億)
+MIN_TURNOVER_FLOOR = 0.15            # 開盤極早期的最低門檻，避免噪音
+QUIET_PCT_LOW = -1.5                 # 策略三：價格變動區間(避免跟策略一重疊)
+QUIET_PCT_HIGH = 2.5
+AVG_VOLUME_LOOKBACK_DAYS = "20d"
+CACHE_PATH = "avg_volume_cache.csv"
+ALERT_STATE_PATH = "alert_state.csv"     # 跨執行的「已發送」紀錄：同一檔股票今天發過一次就不再發
+
+# ---- 策略三分級表：用「近20日平均每日成交金額(億)」當流動性/籌碼活躍度的替代指標 ----
+# 小型冷門股(平均每日成交金額 < 0.5億)：太容易因為隨便幾張成交就出現爆表倍數，直接排除策略三
+# 每一列: (該級距最低平均日成交金額門檻, 相對量能倍數門檻, 現在金額最低門檻(億), 現在最低張數)
+VOLUME_TIERS = [
+    (5.0, 1.8, 0.5, 50),   # 大型活躍股：門檻最寬鬆
+    (0.5, 2.5, 0.3, 80),   # 中型股：中等門檻
+    # 平均日成交金額 < 0.5億 的小型冷門股 -> 不適用策略三，見 compute_metrics
+]
 
 # 台股市值前500監控池
 WATCH_STOCKS = {
@@ -147,11 +170,12 @@ WATCH_STOCKS = {
     '9958': '世紀鋼'
 }
 
+
 def send_telegram(message):
     url = f'https://api.telegram.org/bot{TOKEN}/sendMessage'
     for chat_id in CHAT_IDS:
         chat_id = chat_id.strip()
-        if not chat_id: 
+        if not chat_id:
             continue
         payload = {'chat_id': chat_id, 'text': message, 'parse_mode': 'HTML'}
         try:
@@ -159,101 +183,244 @@ def send_telegram(message):
         except Exception:
             pass
 
+
+def load_alert_state(path):
+    """讀取跨執行的發送紀錄：今天已經發過訊號的股票代號集合。隔天自動失效。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    state = set()
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                reader = csv.reader(f)
+                for row in reader:
+                    if len(row) != 2:
+                        continue
+                    date_str, code = row
+                    if date_str == today:
+                        state.add(code)
+        except Exception:
+            pass
+    return state
+
+
+def save_alert_state(path, state):
+    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            for code in state:
+                writer.writerow([today, code])
+    except Exception:
+        pass
+
+
+def load_avg_volume_cache(path):
+    """讀取當日快取，若不是今天的就視為過期。每筆存: 日均量(股), 日均成交金額(億)"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    cache = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                reader = csv.reader(f)
+                for row in reader:
+                    if len(row) != 4:
+                        continue
+                    date_str, code, avg_vol, avg_turnover = row
+                    if date_str == today:
+                        cache[code] = (float(avg_vol), float(avg_turnover))
+        except Exception:
+            pass
+    return cache
+
+
+def save_avg_volume_cache(path, cache):
+    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            for code, (avg_vol, avg_turnover) in cache.items():
+                writer.writerow([today, code, avg_vol, avg_turnover])
+    except Exception:
+        pass
+
+
+def fetch_avg_volumes(ticker_suffix_map, cache_path):
+    """
+    取得每檔股票近20日「日均成交量(股)」與「日均成交金額(億)」。
+    後者用來當作股本/市值大小的替代指標，避免冷門小型股用相對量能亂觸發。
+    有當日快取就不重打 API，避免每次掃描都重抓 500 檔的日線。
+    """
+    cache = load_avg_volume_cache(cache_path)
+    missing = {code: suf for code, suf in ticker_suffix_map.items() if code not in cache}
+
+    if missing:
+        tickers = [f"{code}{suf}" for code, suf in missing.items()]
+        try:
+            hist = yf.download(tickers, period=AVG_VOLUME_LOOKBACK_DAYS, interval="1d",
+                                group_by='ticker', progress=False)
+        except Exception:
+            hist = None
+
+        for code, suf in missing.items():
+            ticker = f"{code}{suf}"
+            try:
+                if len(tickers) == 1:
+                    vol_series = hist['Volume']
+                    close_series = hist['Close']
+                else:
+                    vol_series = hist[ticker]['Volume']
+                    close_series = hist[ticker]['Close']
+                daily = pd.DataFrame({'vol': vol_series, 'close': close_series}).dropna()
+                daily = daily[daily['vol'] > 0]
+                if len(daily) > 0:
+                    avg_vol = float(daily['vol'].mean())
+                    avg_turnover_billion = float((daily['vol'] * daily['close']).mean()) / 100000000
+                    cache[code] = (avg_vol, avg_turnover_billion)
+            except Exception:
+                continue
+
+        save_avg_volume_cache(cache_path, cache)
+
+    return cache
+
+
+def get_volume_tier(avg_turnover_billion):
+    """
+    依「近20日平均每日成交金額(億)」判斷分級，回傳 (相對量能倍數門檻, 現在金額最低門檻, 現在最低張數)。
+    None 代表這檔股票太冷門，不適用策略三(相對量能再高都是噪音，直接排除)。
+    """
+    for min_avg_turnover, relative_trigger, min_turnover_now, min_lots in VOLUME_TIERS:
+        if avg_turnover_billion >= min_avg_turnover:
+            return (relative_trigger, min_turnover_now, min_lots)
+    return None
+
+
+def compute_metrics(df, open_price, avg_daily_volume, avg_turnover_billion):
+    """算出單一時間點(某個切片長度)的所有指標，past/now共用同一套邏輯"""
+    current_price = float(df['Close'].iloc[-1])
+    intraday_low = float(df['Low'].min())
+    volume_lots = int(df['Volume'].sum() / 1000)
+    elapsed_minutes = max(len(df), 1)
+
+    percent_change = ((current_price - open_price) / open_price) * 100
+    turnover_billion = (current_price * volume_lots * 1000) / 100000000
+    drop_from_open = ((intraday_low - open_price) / open_price) * 100
+    rebound_from_low = ((current_price - intraday_low) / intraday_low) * 100 if intraday_low > 0 else 0
+
+    # 時間校正後的金額門檻：早盤門檻自動放低，但設一個下限避免噪音
+    time_ratio = min(elapsed_minutes / TOTAL_SESSION_MINUTES, 1.0)
+    dyn_threshold_1 = max(BASE_TURNOVER_FULLDAY * time_ratio, MIN_TURNOVER_FLOOR)
+    dyn_threshold_2 = max(BASE_TURNOVER_FULLDAY_S2 * time_ratio, MIN_TURNOVER_FLOOR)
+
+    strategy_1 = (percent_change >= 4.0 and turnover_billion >= dyn_threshold_1)
+    strategy_2 = (drop_from_open <= -2.0 and rebound_from_low >= 2.5 and turnover_billion >= dyn_threshold_2)
+
+    # 策略三：相對量能吸籌 —— 依股票大小分級套用不同門檻，小型冷門股直接排除
+    strategy_3 = False
+    relative_volume = 0.0
+    if avg_daily_volume and avg_daily_volume > 0 and avg_turnover_billion is not None:
+        tier = get_volume_tier(avg_turnover_billion)
+        if tier is not None:
+            relative_trigger, min_turnover_now, min_lots = tier
+            expected_volume_now = avg_daily_volume * time_ratio
+            actual_volume_shares = volume_lots * 1000
+            relative_volume = actual_volume_shares / expected_volume_now if expected_volume_now > 0 else 0
+            strategy_3 = (relative_volume >= relative_trigger and
+                          QUIET_PCT_LOW <= percent_change <= QUIET_PCT_HIGH and
+                          turnover_billion >= min_turnover_now and
+                          volume_lots >= min_lots)
+
+    return {
+        'current_price': current_price,
+        'percent_change': percent_change,
+        'turnover_billion': turnover_billion,
+        'volume_lots': volume_lots,
+        'relative_volume': relative_volume,
+        'strategy_1': strategy_1,
+        'strategy_2': strategy_2,
+        'strategy_3': strategy_3,
+    }
+
+
 def main():
-    print("🚀 啟動雙核掃描 (新增數據容錯緩衝)...")
-    
+    print("🚀 啟動雙核掃描 (自動辨識上市/上櫃通道，含時間校正 + 相對量能)...")
+
+    # --- 階段一：預設抓取上市 (.TW) ---
     tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
-    data_tw = yf.download(tickers_tw, period="2d", interval="1m", group_by='ticker', progress=False)
-    
+    data_tw = yf.download(tickers_tw, period="1d", interval="1m", group_by='ticker', progress=False)
+
     valid_data = {}
+    ticker_suffix_map = {}
     missing_codes = []
-    
+
     for code in WATCH_STOCKS.keys():
         ticker_tw = f"{code}.TW"
         if ticker_tw in data_tw and not data_tw[ticker_tw].empty:
             valid_data[code] = data_tw[ticker_tw].dropna()
+            ticker_suffix_map[code] = ".TW"
         else:
             missing_codes.append(code)
-            
+
+    # --- 階段二：找不到的改抓上櫃 (.TWO) ---
     if missing_codes:
         tickers_two = [f"{code}.TWO" for code in missing_codes]
-        data_two = yf.download(tickers_two, period="2d", interval="1m", group_by='ticker', progress=False)
+        data_two = yf.download(tickers_two, period="1d", interval="1m", group_by='ticker', progress=False)
+
         for code in missing_codes:
             ticker_two = f"{code}.TWO"
             if ticker_two in data_two and not data_two[ticker_two].empty:
                 valid_data[code] = data_two[ticker_two].dropna()
+                ticker_suffix_map[code] = ".TWO"
 
+    # --- 階段三：取得日均量與日均金額基準(有快取就不重抓) ---
+    baseline_dict = fetch_avg_volumes(ticker_suffix_map, CACHE_PATH)
+
+    alert_state = load_alert_state(ALERT_STATE_PATH)
     alerts = []
-    
+
     for code, df in valid_data.items():
         name = WATCH_STOCKS[code]
-        if df.empty: 
+        if df.empty:
             continue
-            
-        today_date = df.index[-1].date()
-        today_df = df[df.index.date == today_date]
-        past_df = df[df.index.date < today_date]
-        
-        if today_df.empty:
-            continue
-            
-        if past_df.empty:
-            prev_close = float(today_df['Open'].iloc[0])
-        else:
-            prev_close = float(past_df['Close'].iloc[-1])
-            
-        current_price = float(today_df['Close'].iloc[-1])
-        intraday_low = float(today_df['Low'].min())
-        volume_lots = int(today_df['Volume'].sum() / 1000)
-        
-        if prev_close == 0 or intraday_low == 0: 
-            continue
-        
-        percent_change = ((current_price - prev_close) / prev_close) * 100
-        turnover_billion = (current_price * volume_lots * 1000) / 100000000
-        
-        drop_from_prev = ((intraday_low - prev_close) / prev_close) * 100
-        rebound_from_low = ((current_price - intraday_low) / intraday_low) * 100
-        
-        # ==========================================
-        # 修正：突破放寬至 3.5%，V轉跌幅容錯至 -1.5%、反彈 2.0%
-        # ==========================================
-        strategy_1_now = (percent_change >= 3.5 and turnover_billion >= 2.0)
-        strategy_2_now = (drop_from_prev <= -1.5 and rebound_from_low >= 2.0 and turnover_billion >= 0.5)
-        
-        if strategy_1_now or strategy_2_now:
-            past_triggered = False
-            
-            if len(today_df) > 5:
-                past_5m_df = today_df.iloc[:-5]
-                past_price = float(past_5m_df['Close'].iloc[-1])
-                past_vol_lots = int(past_5m_df['Volume'].sum() / 1000)
-                past_low = float(past_5m_df['Low'].min())
-                
-                past_pct = ((past_price - prev_close) / prev_close) * 100
-                past_turnover = (past_price * past_vol_lots * 1000) / 100000000
-                past_drop = ((past_low - prev_close) / prev_close) * 100
-                past_rebound = ((past_price - past_low) / past_low) * 100
-                
-                # 時光機同步放寬
-                past_strat_1 = (past_pct >= 3.5 and past_turnover >= 2.0)
-                past_strat_2 = (past_drop <= -1.5 and past_rebound >= 2.0 and past_turnover >= 0.5)
-                
-                if past_strat_1 or past_strat_2:
-                    past_triggered = True
 
-            if not past_triggered:
-                signal_type = "🔥強勢突破" if strategy_1_now else "🪝V轉抄底"
-                alerts.append(
-                    f"<b>{code} {name}</b> {signal_type}\n"
-                    f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
-                    f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>"
-                )
-            
+        if code in alert_state:
+            continue  # 今天已經發過這檔股票的訊號了，不管條件是否再次滿足都不再發
+
+        open_price = float(df['Open'].iloc[0])
+        if open_price == 0:
+            continue
+
+        baseline = baseline_dict.get(code)
+        avg_daily_volume, avg_turnover_billion = baseline if baseline else (None, None)
+        now_metrics = compute_metrics(df, open_price, avg_daily_volume, avg_turnover_billion)
+
+        if now_metrics['strategy_1'] or now_metrics['strategy_2'] or now_metrics['strategy_3']:
+            if now_metrics['strategy_1']:
+                signal_type = "🔥強勢突破"
+            elif now_metrics['strategy_2']:
+                signal_type = "🪝V轉抄底"
+            else:
+                signal_type = "🕵️隱性吸籌"
+
+            extra_line = ""
+            if now_metrics['strategy_3']:
+                extra_line = f"\n ↳ 量能倍數：<code>{now_metrics['relative_volume']:.1f}x</code>（相對該時段應有量）"
+
+            alerts.append(
+                f"<b>{code} {name}</b> {signal_type}\n"
+                f" ↳ 現價：<code>{now_metrics['current_price']:.2f}元</code> ❘ 漲幅：<code>{now_metrics['percent_change']:+.2f}%</code>\n"
+                f" ↳ 盤中量：<code>{now_metrics['volume_lots']:,}張</code> ❘ 金額：<code>{now_metrics['turnover_billion']:.1f}億</code>"
+                f"{extra_line}"
+            )
+            alert_state.add(code)
+
+    save_alert_state(ALERT_STATE_PATH, alert_state)
+
     if alerts:
         send_telegram("🚨 <b>盤中大戶監控 (新發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
     else:
-        print("目前無新發動或V轉的股票。")
+        print("目前無新發動、V轉或隱性吸籌的股票。")
+
 
 if __name__ == '__main__':
     main()
