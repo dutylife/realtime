@@ -160,9 +160,8 @@ def send_telegram(message):
             pass
 
 def main():
-    print("🚀 啟動雙核掃描 (V轉資金門檻降至0.5億)...")
+    print("🚀 啟動雙核掃描 (新增數據容錯緩衝)...")
     
-    # 為了抓到昨收，把 period 改成 2d
     tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
     data_tw = yf.download(tickers_tw, period="2d", interval="1m", group_by='ticker', progress=False)
     
@@ -216,11 +215,11 @@ def main():
         drop_from_prev = ((intraday_low - prev_close) / prev_close) * 100
         rebound_from_low = ((current_price - intraday_low) / intraday_low) * 100
         
-        # 策略一：強勢突破 (漲幅 >= 4% 且 金額 >= 2億)
-        strategy_1_now = (percent_change >= 4.0 and turnover_billion >= 2.0)
-        
-        # 策略二：洗盤V轉 (盤中比昨收跌破2%，拉起>2.5%，金額降至>=0.5億)
-        strategy_2_now = (drop_from_prev <= -2.0 and rebound_from_low >= 2.5 and turnover_billion >= 0.5)
+        # ==========================================
+        # 修正：突破放寬至 3.5%，V轉跌幅容錯至 -1.5%、反彈 2.0%
+        # ==========================================
+        strategy_1_now = (percent_change >= 3.5 and turnover_billion >= 2.0)
+        strategy_2_now = (drop_from_prev <= -1.5 and rebound_from_low >= 2.0 and turnover_billion >= 0.5)
         
         if strategy_1_now or strategy_2_now:
             past_triggered = False
@@ -236,9 +235,9 @@ def main():
                 past_drop = ((past_low - prev_close) / prev_close) * 100
                 past_rebound = ((past_price - past_low) / past_low) * 100
                 
-                past_strat_1 = (past_pct >= 4.0 and past_turnover >= 2.0)
-                # 這裡的防洗頻也要同步改為 0.5 億
-                past_strat_2 = (past_drop <= -2.0 and past_rebound >= 2.5 and past_turnover >= 0.5)
+                # 時光機同步放寬
+                past_strat_1 = (past_pct >= 3.5 and past_turnover >= 2.0)
+                past_strat_2 = (past_drop <= -1.5 and past_rebound >= 2.0 and past_turnover >= 0.5)
                 
                 if past_strat_1 or past_strat_2:
                     past_triggered = True
