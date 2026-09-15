@@ -160,7 +160,7 @@ def send_telegram(message):
             pass
 
 def main():
-    print("🚀 啟動雙核掃描 (Pandas 全局記憶防重複 + Yahoo線圖連結版)...")
+    print("🚀 啟動雙核掃描 (智慧狀態機：無限波段發動版)...")
     
     tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
     data_tw = yf.download(tickers_tw, period="2d", interval="1m", group_by='ticker', progress=False)
@@ -205,73 +205,111 @@ def main():
         if prev_close == 0: 
             continue
 
-        # Pandas 向量化計算今日每分鐘的累積狀態
+        # Pandas 向量化計算
         cum_vol_lots = today_df['Volume'].cumsum() / 1000
-        turnovers = (today_df['Close'] * cum_vol_lots * 1000) / 100000000
         pcts = ((today_df['Close'] - prev_close) / prev_close) * 100
+        turnovers = (today_df['Close'] * cum_vol_lots * 1000) / 100000000
         cum_mins = today_df['Low'].cummin()
         drops = ((cum_mins - prev_close) / prev_close) * 100
         rebounds = ((today_df['Close'] - cum_mins) / cum_mins) * 100
-
-        # 抓取最新一筆資料用於顯示推播
+        
         current_price = float(today_df['Close'].iloc[-1])
-        percent_change = float(pcts.iloc[-1])
-        volume_lots = int(cum_vol_lots.iloc[-1])
-        turnover_billion = float(turnovers.iloc[-1])
-        
-        # 動態分級門檻
-        if current_price >= 300:
-            target_brk = 0.3  
-            target_v = 0.15   
-        elif current_price >= 100:
-            target_brk = 0.5  
-            target_v = 0.25   
-        elif current_price >= 50:
-            target_brk = 0.8  
-            target_v = 0.4    
-        else:
-            target_brk = 1.0  
-            target_v = 0.5    
 
-        # 策略觸發遮罩 (True/False 陣列)
+        # 動態分級門檻 (低價股 % 數優先，量能改為最低防護網)
+        if current_price >= 300:
+            target_brk, target_v = 0.3, 0.15
+        elif current_price >= 100:
+            target_brk, target_v = 0.5, 0.25
+        elif current_price >= 50:
+            target_brk, target_v = 0.8, 0.4
+        else:
+            target_brk, target_v = 0.4, 0.2
+
+        # 🎯 建立策略達標遮罩陣列
         strat1_mask = (pcts >= 1.5) & (turnovers >= target_brk)
-        strat2_mask = (drops <= -1.5) & (rebounds >= 2.0) & (turnovers >= target_v)
-        
-        strategy_1_now = bool(strat1_mask.iloc[-1])
-        strategy_2_now = bool(strat2_mask.iloc[-1])
-        
-        if strategy_1_now or strategy_2_now:
-            # 取得 4 分鐘前的時間點作為「歷史記憶」的分界線
-            cutoff_time = today_df.index[-1] - pd.Timedelta(minutes=4)
+        strat2_mask = (drops <= -4.0) & (rebounds >= 2.5) & (turnovers >= target_v)
+
+        # 🤖 狀態機變數：精準波段追蹤 (Wave Tracker)
+        state = 'IDLE' # 狀態：'IDLE'(待命中), 'WAVE_UP'(上漲波段中), 'WASH_OUT'(洗盤回檔中)
+        peak_pct = -999.0
+        trough_pct = 999.0
+        trigger_times = [] 
+
+        # 模擬今天每一分鐘的狀態變化 (尋找每一次呼吸的轉折點)
+        for i in range(len(today_df)):
+            c_pct = pcts.iloc[i]
+            c_T1 = strat1_mask.iloc[i]
+            c_T2 = strat2_mask.iloc[i]
             
-            # 擷取歷史紀錄 (不含最近 4 分鐘)
-            past_strat1_mask = strat1_mask[today_df.index < cutoff_time]
-            past_strat2_mask = strat2_mask[today_df.index < cutoff_time]
+            if state == 'IDLE':
+                # 第一波發動
+                if c_T1 or c_T2:
+                    state = 'WAVE_UP'
+                    peak_pct = c_pct
+                    trigger_times.append({
+                        'time': today_df.index[i],
+                        'type': 'T2' if c_T2 else 'T1',
+                        'low': float(cum_mins.iloc[i]),
+                        'drop': float(drops.iloc[i])
+                    })
+            elif state == 'WAVE_UP':
+                # 在波段中，持續記錄本波最高點
+                peak_pct = max(peak_pct, c_pct)
+                # Trend Down 洗盤判定：從本波最高點回檔超過 1.5%
+                if peak_pct - c_pct >= 1.5:
+                    state = 'WASH_OUT'
+                    trough_pct = c_pct
+            elif state == 'WASH_OUT':
+                # 在洗盤中，持續記錄洗盤最低點
+                trough_pct = min(trough_pct, c_pct)
+                # Trend Up 新波段判定：從洗盤最低點再度拉升超過 1.5%，且大戶資金仍達標
+                if (c_pct - trough_pct >= 1.5) and (c_T1 or c_T2):
+                    state = 'WAVE_UP'
+                    peak_pct = c_pct
+                    trigger_times.append({
+                        'time': today_df.index[i],
+                        'type': 'T2' if c_T2 else 'T1',
+                        'low': float(cum_mins.iloc[i]),
+                        'drop': float(drops.iloc[i])
+                    })
+
+        # 判斷是否需要在此刻發出推播 (檢查最後一次觸發是不是在最近的掃描週期內)
+        if trigger_times:
+            last_trigger = trigger_times[-1]
             
-            # 只要今天稍早「曾經」觸發過，就判定為 True (打上標籤，今日不再報警)
-            past_strat_1 = past_strat1_mask.any() if not past_strat1_mask.empty else False
-            past_strat_2 = past_strat2_mask.any() if not past_strat2_mask.empty else False
-            
-            # 必須是現在觸發，且今天稍早從未觸發過，才會放行
-            alert_strat1 = strategy_1_now and not past_strat_1
-            alert_strat2 = strategy_2_now and not past_strat_2
-            
-            if alert_strat1 or alert_strat2:
-                signal_type = "🔥起漲發動" if alert_strat1 else "🪝V轉抄底"
-                # 建立 Yahoo 奇摩股市的線圖連結
+            # 使用 8 分鐘寬容值，確保 GitHub 排程稍有延遲也不會漏接最新一波
+            if last_trigger['time'] >= today_df.index[-1] - pd.Timedelta(minutes=8):
+                percent_change = float(pcts.iloc[-1])
+                volume_lots = int(cum_vol_lots.iloc[-1])
+                turnover_billion = float(turnovers.iloc[-1])
                 chart_link = f"https://tw.stock.yahoo.com/quote/{code}"
                 
-                alerts.append(
-                    f"<b>{code} {name}</b> {signal_type}\n"
-                    f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
-                    f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>\n"
-                    f" 📊 <a href='{chart_link}'>點我看技術線圖</a>"
-                )
+                # 判斷是第幾波發動，顯示於標題
+                wave_count = len(trigger_times)
+                wave_badge = "" if wave_count == 1 else f" <b>(第{wave_count}波發動)</b>"
+                
+                if last_trigger['type'] == 'T2':
+                    lowest_price = last_trigger['low']
+                    lowest_pct = last_trigger['drop']
+                    alerts.append(
+                        f"<b>{code} {name}</b> 👹深V大逆轉{wave_badge}\n"
+                        f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
+                        f" ↳ 盤中低點：<code>{lowest_price:.2f}元</code> (底 {lowest_pct:.2f}%)\n"
+                        f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>\n"
+                        f" 📊 <a href='{chart_link}'>點我看技術線圖</a>"
+                    )
+                else:
+                    alerts.append(
+                        f"<b>{code} {name}</b> 🔥初升段點火{wave_badge}\n"
+                        f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
+                        f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>\n"
+                        f" 📊 <a href='{chart_link}'>點我看技術線圖</a>"
+                    )
             
     if alerts:
-        send_telegram("🚨 <b>盤中大戶監控 (新發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
+        send_telegram("🚨 <b>盤中大戶監控 (新波段發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
     else:
-        print("目前無起漲或V轉的股票。")
+        print("目前無新波段起漲或深V的股票。")
 
 if __name__ == '__main__':
     main()
