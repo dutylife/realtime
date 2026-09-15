@@ -8,7 +8,7 @@ warnings.filterwarnings("ignore")
 TOKEN = os.getenv('TELEGRAM_TOKEN')
 CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID').split(',')
 
-# 台股市值前500監控池 (包含 4540 全球傳動)
+# 台股市值前500監控池 (已包含 4540 全球傳動)
 WATCH_STOCKS = {
     '1101': '台泥', '1102': '亞泥', '1103': '嘉泥', '1104': '環泥', '1108': '幸福',
     '1109': '信大', '1110': '東泥', '1201': '味全', '1203': '味王', '1210': '大成',
@@ -153,14 +153,14 @@ def send_telegram(message):
         chat_id = chat_id.strip()
         if not chat_id: 
             continue
-        payload = {'chat_id': chat_id, 'text': message, 'parse_mode': 'HTML'}
+        payload = {'chat_id': chat_id, 'text': message, 'parse_mode': 'HTML', 'disable_web_page_preview': True}
         try:
             requests.post(url, data=payload, timeout=10)
         except Exception:
             pass
 
 def main():
-    print("🚀 啟動雙核掃描 (Pandas 全局記憶防重複版)...")
+    print("🚀 啟動雙核掃描 (Pandas 全局記憶防重複 + Yahoo線圖連結版)...")
     
     tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
     data_tw = yf.download(tickers_tw, period="2d", interval="1m", group_by='ticker', progress=False)
@@ -205,9 +205,7 @@ def main():
         if prev_close == 0: 
             continue
 
-        # ==========================================
-        # 1. Pandas 向量化計算今日每分鐘的累積狀態
-        # ==========================================
+        # Pandas 向量化計算今日每分鐘的累積狀態
         cum_vol_lots = today_df['Volume'].cumsum() / 1000
         turnovers = (today_df['Close'] * cum_vol_lots * 1000) / 100000000
         pcts = ((today_df['Close'] - prev_close) / prev_close) * 100
@@ -221,9 +219,7 @@ def main():
         volume_lots = int(cum_vol_lots.iloc[-1])
         turnover_billion = float(turnovers.iloc[-1])
         
-        # ==========================================
-        # 2. 動態分級門檻
-        # ==========================================
+        # 動態分級門檻
         if current_price >= 300:
             target_brk = 0.3  
             target_v = 0.15   
@@ -237,9 +233,7 @@ def main():
             target_brk = 1.0  
             target_v = 0.5    
 
-        # ==========================================
-        # 3. 策略觸發遮罩 (True/False 陣列)
-        # ==========================================
+        # 策略觸發遮罩 (True/False 陣列)
         strat1_mask = (pcts >= 1.5) & (turnovers >= target_brk)
         strat2_mask = (drops <= -1.5) & (rebounds >= 2.0) & (turnovers >= target_v)
         
@@ -250,7 +244,7 @@ def main():
             # 取得 4 分鐘前的時間點作為「歷史記憶」的分界線
             cutoff_time = today_df.index[-1] - pd.Timedelta(minutes=4)
             
-            # 擷取歷史紀錄 (不含最近 4 分鐘，避免因為排程延遲造成誤判)
+            # 擷取歷史紀錄 (不含最近 4 分鐘)
             past_strat1_mask = strat1_mask[today_df.index < cutoff_time]
             past_strat2_mask = strat2_mask[today_df.index < cutoff_time]
             
@@ -264,10 +258,14 @@ def main():
             
             if alert_strat1 or alert_strat2:
                 signal_type = "🔥起漲發動" if alert_strat1 else "🪝V轉抄底"
+                # 建立 Yahoo 奇摩股市的線圖連結
+                chart_link = f"https://tw.stock.yahoo.com/quote/{code}"
+                
                 alerts.append(
                     f"<b>{code} {name}</b> {signal_type}\n"
                     f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
-                    f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>"
+                    f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>\n"
+                    f" 📊 <a href='{chart_link}'>點我看技術線圖</a>"
                 )
             
     if alerts:
