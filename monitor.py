@@ -8,7 +8,7 @@ warnings.filterwarnings("ignore")
 TOKEN = os.getenv('TELEGRAM_TOKEN')
 CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID').split(',')
 
-# 台股市值前500監控池 (已新增 4540 全球傳動)
+# 台股市值前500監控池 (包含 4540 全球傳動)
 WATCH_STOCKS = {
     '1101': '台泥', '1102': '亞泥', '1103': '嘉泥', '1104': '環泥', '1108': '幸福',
     '1109': '信大', '1110': '東泥', '1201': '味全', '1203': '味王', '1210': '大成',
@@ -160,7 +160,7 @@ def send_telegram(message):
             pass
 
 def main():
-    print("🚀 啟動雙核掃描 (新增初升段提早起漲條件)...")
+    print("🚀 啟動雙核掃描 (Pandas 全局記憶防重複版)...")
     
     tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
     data_tw = yf.download(tickers_tw, period="2d", interval="1m", group_by='ticker', progress=False)
@@ -202,63 +202,68 @@ def main():
         else:
             prev_close = float(past_df['Close'].iloc[-1])
             
-        current_price = float(today_df['Close'].iloc[-1])
-        intraday_low = float(today_df['Low'].min())
-        volume_lots = int(today_df['Volume'].sum() / 1000)
-        
-        if prev_close == 0 or intraday_low == 0: 
+        if prev_close == 0: 
             continue
-        
-        percent_change = ((current_price - prev_close) / prev_close) * 100
-        turnover_billion = (current_price * volume_lots * 1000) / 100000000
-        
-        drop_from_prev = ((intraday_low - prev_close) / prev_close) * 100
-        rebound_from_low = ((current_price - intraday_low) / intraday_low) * 100
+
+        # ==========================================
+        # 1. Pandas 向量化計算今日每分鐘的累積狀態
+        # ==========================================
+        cum_vol_lots = today_df['Volume'].cumsum() / 1000
+        turnovers = (today_df['Close'] * cum_vol_lots * 1000) / 100000000
+        pcts = ((today_df['Close'] - prev_close) / prev_close) * 100
+        cum_mins = today_df['Low'].cummin()
+        drops = ((cum_mins - prev_close) / prev_close) * 100
+        rebounds = ((today_df['Close'] - cum_mins) / cum_mins) * 100
+
+        # 抓取最新一筆資料用於顯示推播
+        current_price = float(today_df['Close'].iloc[-1])
+        percent_change = float(pcts.iloc[-1])
+        volume_lots = int(cum_vol_lots.iloc[-1])
+        turnover_billion = float(turnovers.iloc[-1])
         
         # ==========================================
-        # 動態分級制度 (門檻大幅下修，抓初升段)
+        # 2. 動態分級門檻
         # ==========================================
         if current_price >= 300:
-            target_brk = 0.3  # 高價股起漲需 3000萬
-            target_v = 0.15   # 高價股V轉需 1500萬
+            target_brk = 0.3  
+            target_v = 0.15   
         elif current_price >= 100:
-            target_brk = 0.5  # 中高價起漲需 5000萬
-            target_v = 0.25   # 中高價V轉需 2500萬
+            target_brk = 0.5  
+            target_v = 0.25   
         elif current_price >= 50:
-            target_brk = 0.8  # 中低價起漲需 8000萬
-            target_v = 0.4    # 中低價V轉需 4000萬
+            target_brk = 0.8  
+            target_v = 0.4    
         else:
-            target_brk = 1.0  # 低價股起漲需 1億
-            target_v = 0.5    # 低價股V轉需 5000萬
+            target_brk = 1.0  
+            target_v = 0.5    
 
-        # 策略一：初升段起漲 (漲幅門檻大降為 1.5%)
-        strategy_1_now = (percent_change >= 1.5 and turnover_billion >= target_brk)
-        # 策略二：洗盤V轉
-        strategy_2_now = (drop_from_prev <= -1.5 and rebound_from_low >= 2.0 and turnover_billion >= target_v)
+        # ==========================================
+        # 3. 策略觸發遮罩 (True/False 陣列)
+        # ==========================================
+        strat1_mask = (pcts >= 1.5) & (turnovers >= target_brk)
+        strat2_mask = (drops <= -1.5) & (rebounds >= 2.0) & (turnovers >= target_v)
+        
+        strategy_1_now = bool(strat1_mask.iloc[-1])
+        strategy_2_now = bool(strat2_mask.iloc[-1])
         
         if strategy_1_now or strategy_2_now:
-            past_triggered = False
+            # 取得 4 分鐘前的時間點作為「歷史記憶」的分界線
+            cutoff_time = today_df.index[-1] - pd.Timedelta(minutes=4)
             
-            if len(today_df) > 5:
-                past_5m_df = today_df.iloc[:-5]
-                past_price = float(past_5m_df['Close'].iloc[-1])
-                past_vol_lots = int(past_5m_df['Volume'].sum() / 1000)
-                past_low = float(past_5m_df['Low'].min())
-                
-                past_pct = ((past_price - prev_close) / prev_close) * 100
-                past_turnover = (past_price * past_vol_lots * 1000) / 100000000
-                past_drop = ((past_low - prev_close) / prev_close) * 100
-                past_rebound = ((past_price - past_low) / past_low) * 100
-                
-                # 防洗頻也要同步更新為 1.5% 起漲標準
-                past_strat_1 = (past_pct >= 1.5 and past_turnover >= target_brk)
-                past_strat_2 = (past_drop <= -1.5 and past_rebound >= 2.0 and past_turnover >= target_v)
-                
-                if past_strat_1 or past_strat_2:
-                    past_triggered = True
-
-            if not past_triggered:
-                signal_type = "🔥起漲發動" if strategy_1_now else "🪝V轉抄底"
+            # 擷取歷史紀錄 (不含最近 4 分鐘，避免因為排程延遲造成誤判)
+            past_strat1_mask = strat1_mask[today_df.index < cutoff_time]
+            past_strat2_mask = strat2_mask[today_df.index < cutoff_time]
+            
+            # 只要今天稍早「曾經」觸發過，就判定為 True (打上標籤，今日不再報警)
+            past_strat_1 = past_strat1_mask.any() if not past_strat1_mask.empty else False
+            past_strat_2 = past_strat2_mask.any() if not past_strat2_mask.empty else False
+            
+            # 必須是現在觸發，且今天稍早從未觸發過，才會放行
+            alert_strat1 = strategy_1_now and not past_strat_1
+            alert_strat2 = strategy_2_now and not past_strat_2
+            
+            if alert_strat1 or alert_strat2:
+                signal_type = "🔥起漲發動" if alert_strat1 else "🪝V轉抄底"
                 alerts.append(
                     f"<b>{code} {name}</b> {signal_type}\n"
                     f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
