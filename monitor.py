@@ -5,10 +5,14 @@ import yfinance as yf
 import warnings
 warnings.filterwarnings("ignore")
 
-TOKEN = os.getenv('TELEGRAM_TOKEN')
-CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID').split(',')
+# 隱藏 yfinance 煩人的提示訊息
+import logging
+logging.getLogger('yfinance').setLevel(logging.CRITICAL)
 
-# 台股市值前500監控池 (已包含 4540 全球傳動)
+TOKEN = os.getenv('TELEGRAM_TOKEN')
+CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID', '').split(',')
+
+# 台股市值前500監控池 (已包含你原有的所有名單與 4540 全球傳動)
 WATCH_STOCKS = {
     '1101': '台泥', '1102': '亞泥', '1103': '嘉泥', '1104': '環泥', '1108': '幸福',
     '1109': '信大', '1110': '東泥', '1201': '味全', '1203': '味王', '1210': '大成',
@@ -160,32 +164,44 @@ def send_telegram(message):
             pass
 
 def main():
-    print("🚀 啟動雙核掃描 (智慧狀態機：無限波段發動版)...")
+    print("🚀 啟動雙核掃描 (新增日K、月線與支撐壓力計算)...")
     
     tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
-    data_tw = yf.download(tickers_tw, period="2d", interval="1m", group_by='ticker', progress=False)
     
-    valid_data = {}
+    # 同時抓取 1分鐘線(看盤中) 與 日線(算月線與支撐壓力)
+    print("📥 正在下載上市股票資料...")
+    data_tw_1m = yf.download(tickers_tw, period="2d", interval="1m", group_by='ticker', progress=False)
+    data_tw_1d = yf.download(tickers_tw, period="2mo", interval="1d", group_by='ticker', progress=False)
+    
+    valid_1m_data = {}
+    valid_1d_data = {}
     missing_codes = []
     
     for code in WATCH_STOCKS.keys():
         ticker_tw = f"{code}.TW"
-        if ticker_tw in data_tw and not data_tw[ticker_tw].empty:
-            valid_data[code] = data_tw[ticker_tw].dropna()
+        if ticker_tw in data_tw_1m and not data_tw_1m[ticker_tw].empty:
+            valid_1m_data[code] = data_tw_1m[ticker_tw].dropna()
+            valid_1d_data[code] = data_tw_1d[ticker_tw].dropna() if ticker_tw in data_tw_1d else pd.DataFrame()
         else:
             missing_codes.append(code)
             
+    # 處理上櫃股票 (補缺)
     if missing_codes:
+        print(f"📥 正在下載上櫃股票資料 (共 {len(missing_codes)} 檔)...")
         tickers_two = [f"{code}.TWO" for code in missing_codes]
-        data_two = yf.download(tickers_two, period="2d", interval="1m", group_by='ticker', progress=False)
+        data_two_1m = yf.download(tickers_two, period="2d", interval="1m", group_by='ticker', progress=False)
+        data_two_1d = yf.download(tickers_two, period="2mo", interval="1d", group_by='ticker', progress=False)
+        
         for code in missing_codes:
             ticker_two = f"{code}.TWO"
-            if ticker_two in data_two and not data_two[ticker_two].empty:
-                valid_data[code] = data_two[ticker_two].dropna()
+            if ticker_two in data_two_1m and not data_two_1m[ticker_two].empty:
+                valid_1m_data[code] = data_two_1m[ticker_two].dropna()
+                valid_1d_data[code] = data_two_1d[ticker_two].dropna() if ticker_two in data_two_1d else pd.DataFrame()
 
     alerts = []
     
-    for code, df in valid_data.items():
+    print("⚙️ 開始計算雷達條件與當沖關卡...")
+    for code, df in valid_1m_data.items():
         name = WATCH_STOCKS[code]
         if df.empty: 
             continue
@@ -194,122 +210,123 @@ def main():
         today_df = df[df.index.date == today_date]
         past_df = df[df.index.date < today_date]
         
-        if today_df.empty:
-            continue
+        if today_df.empty: continue
             
         if past_df.empty:
             prev_close = float(today_df['Open'].iloc[0])
         else:
             prev_close = float(past_df['Close'].iloc[-1])
             
-        if prev_close == 0: 
-            continue
+        if prev_close == 0: continue
 
-        # Pandas 向量化計算
+        # --- 盤中 1分鐘線 向量化計算 ---
         cum_vol_lots = today_df['Volume'].cumsum() / 1000
-        pcts = ((today_df['Close'] - prev_close) / prev_close) * 100
         turnovers = (today_df['Close'] * cum_vol_lots * 1000) / 100000000
+        pcts = ((today_df['Close'] - prev_close) / prev_close) * 100
         cum_mins = today_df['Low'].cummin()
         drops = ((cum_mins - prev_close) / prev_close) * 100
         rebounds = ((today_df['Close'] - cum_mins) / cum_mins) * 100
-        
+
+        # 最新報價與盤中動態數據
         current_price = float(today_df['Close'].iloc[-1])
-
-        # 動態分級門檻 (低價股 % 數優先，量能改為最低防護網)
+        percent_change = float(pcts.iloc[-1])
+        
+        day_high = float(today_df['High'].max())
+        day_low = float(today_df['Low'].min())
+        amplitude = ((day_high - day_low) / prev_close) * 100
+        
+        # 均價 (VWAP)
+        total_vol = today_df['Volume'].sum()
+        vwap = float((today_df['Close'] * today_df['Volume']).sum() / total_vol) if total_vol > 0 else current_price
+        
+        # --- 日線資料計算：支撐、壓力、月線 ---
+        df_day = valid_1d_data.get(code, pd.DataFrame())
+        ma_20, pressure_1, pressure_2, support_1, support_2 = 0, 0, 0, 0, 0
+        
+        if len(df_day) >= 2:
+            # iloc[-2] 是昨天資料
+            yest_high = float(df_day['High'].iloc[-2])
+            yest_low = float(df_day['Low'].iloc[-2])
+            yest_close = float(df_day['Close'].iloc[-2])
+            
+            # 月均線 (20MA)
+            if len(df_day) >= 20:
+                ma_20 = float(df_day['Close'].tail(20).mean())
+            else:
+                ma_20 = float(df_day['Close'].mean())
+            
+            # Pivot Points 支撐壓力算法
+            pp = (yest_high + yest_low + yest_close) / 3
+            pressure_1 = (2 * pp) - yest_low
+            pressure_2 = pp + (yest_high - yest_low)
+            support_1 = (2 * pp) - yest_high
+            support_2 = pp - (yest_high - yest_low)
+        
+        # --- 動態分級門檻 ---
         if current_price >= 300:
-            target_brk, target_v = 0.3, 0.15
+            target_brk = 0.3; target_v = 0.15   
         elif current_price >= 100:
-            target_brk, target_v = 0.5, 0.25
+            target_brk = 0.5; target_v = 0.25   
         elif current_price >= 50:
-            target_brk, target_v = 0.8, 0.4
+            target_brk = 0.8; target_v = 0.4    
         else:
-            target_brk, target_v = 0.4, 0.2
+            target_brk = 1.0; target_v = 0.5    
 
-        # 🎯 建立策略達標遮罩陣列
+        # --- 策略觸發遮罩 ---
         strat1_mask = (pcts >= 1.5) & (turnovers >= target_brk)
-        strat2_mask = (drops <= -4.0) & (rebounds >= 2.5) & (turnovers >= target_v)
-
-        # 🤖 狀態機變數：精準波段追蹤 (Wave Tracker)
-        state = 'IDLE' # 狀態：'IDLE'(待命中), 'WAVE_UP'(上漲波段中), 'WASH_OUT'(洗盤回檔中)
-        peak_pct = -999.0
-        trough_pct = 999.0
-        trigger_times = [] 
-
-        # 模擬今天每一分鐘的狀態變化 (尋找每一次呼吸的轉折點)
-        for i in range(len(today_df)):
-            c_pct = pcts.iloc[i]
-            c_T1 = strat1_mask.iloc[i]
-            c_T2 = strat2_mask.iloc[i]
+        strat2_mask = (drops <= -1.5) & (rebounds >= 2.0) & (turnovers >= target_v)
+        
+        strategy_1_now = bool(strat1_mask.iloc[-1])
+        strategy_2_now = bool(strat2_mask.iloc[-1])
+        
+        if strategy_1_now or strategy_2_now:
+            # 4分鐘記憶過濾法
+            cutoff_time = today_df.index[-1] - pd.Timedelta(minutes=4)
+            past_strat1_mask = strat1_mask[today_df.index < cutoff_time]
+            past_strat2_mask = strat2_mask[today_df.index < cutoff_time]
             
-            if state == 'IDLE':
-                # 第一波發動
-                if c_T1 or c_T2:
-                    state = 'WAVE_UP'
-                    peak_pct = c_pct
-                    trigger_times.append({
-                        'time': today_df.index[i],
-                        'type': 'T2' if c_T2 else 'T1',
-                        'low': float(cum_mins.iloc[i]),
-                        'drop': float(drops.iloc[i])
-                    })
-            elif state == 'WAVE_UP':
-                # 在波段中，持續記錄本波最高點
-                peak_pct = max(peak_pct, c_pct)
-                # Trend Down 洗盤判定：從本波最高點回檔超過 1.5%
-                if peak_pct - c_pct >= 1.5:
-                    state = 'WASH_OUT'
-                    trough_pct = c_pct
-            elif state == 'WASH_OUT':
-                # 在洗盤中，持續記錄洗盤最低點
-                trough_pct = min(trough_pct, c_pct)
-                # Trend Up 新波段判定：從洗盤最低點再度拉升超過 1.5%，且大戶資金仍達標
-                if (c_pct - trough_pct >= 1.5) and (c_T1 or c_T2):
-                    state = 'WAVE_UP'
-                    peak_pct = c_pct
-                    trigger_times.append({
-                        'time': today_df.index[i],
-                        'type': 'T2' if c_T2 else 'T1',
-                        'low': float(cum_mins.iloc[i]),
-                        'drop': float(drops.iloc[i])
-                    })
-
-        # 判斷是否需要在此刻發出推播 (檢查最後一次觸發是不是在最近的掃描週期內)
-        if trigger_times:
-            last_trigger = trigger_times[-1]
+            past_strat_1 = past_strat1_mask.any() if not past_strat1_mask.empty else False
+            past_strat_2 = past_strat2_mask.any() if not past_strat2_mask.empty else False
             
-            # 使用 8 分鐘寬容值，確保 GitHub 排程稍有延遲也不會漏接最新一波
-            if last_trigger['time'] >= today_df.index[-1] - pd.Timedelta(minutes=8):
-                percent_change = float(pcts.iloc[-1])
-                volume_lots = int(cum_vol_lots.iloc[-1])
-                turnover_billion = float(turnovers.iloc[-1])
-                chart_link = f"https://tw.stock.yahoo.com/quote/{code}"
+            alert_strat1 = strategy_1_now and not past_strat_1
+            alert_strat2 = strategy_2_now and not past_strat_2
+            
+            if alert_strat1 or alert_strat2:
+                # 決定戰報的標題
+                strategy_title = "氣象預報中 (當沖)..." if alert_strat2 else "主力點火中 (波段)..."
+                strategy_sub = "小風小浪見好就收" if percent_change < 3 else "乘風破浪抱緊處理"
                 
-                # 判斷是第幾波發動，顯示於標題
-                wave_count = len(trigger_times)
-                wave_badge = "" if wave_count == 1 else f" <b>(第{wave_count}波發動)</b>"
+                # 停損直接綁定最深支撐 (支撐2)
+                stop_loss = support_2
                 
-                if last_trigger['type'] == 'T2':
-                    lowest_price = last_trigger['low']
-                    lowest_pct = last_trigger['drop']
-                    alerts.append(
-                        f"<b>{code} {name}</b> 👹深V大逆轉{wave_badge}\n"
-                        f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
-                        f" ↳ 盤中低點：<code>{lowest_price:.2f}元</code> (底 {lowest_pct:.2f}%)\n"
-                        f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>\n"
-                        f" 📊 <a href='{chart_link}'>點我看技術線圖</a>"
-                    )
-                else:
-                    alerts.append(
-                        f"<b>{code} {name}</b> 🔥初升段點火{wave_badge}\n"
-                        f" ↳ 現價：<code>{current_price:.2f}元</code> ❘ 漲幅：<code>{percent_change:+.2f}%</code>\n"
-                        f" ↳ 盤中量：<code>{volume_lots:,}張</code> ❘ 金額：<code>{turnover_billion:.1f}億</code>\n"
-                        f" 📊 <a href='{chart_link}'>點我看技術線圖</a>"
-                    )
+                # 專屬籌碼K線連結 (手機點擊可喚醒 APP)
+                chart_link = f"https://www.cmoney.tw/finance/stock/{code}"
+                
+                # 組裝 HTML 專業戰報
+                alert_msg = f"""<b>{code} {name}</b>
+{strategy_title}
+{strategy_sub}
+浪高: <code>{percent_change:+.2f}%</code>
+停損: <code>{stop_loss:.2f}</code>
+壓力2: <code>{pressure_2:.2f}</code>
+壓力1: <code>{pressure_1:.2f}</code>
+支撐1: <code>{support_1:.2f}</code>
+收盤: <code>{current_price:.2f}</code>
+均價: <code>{vwap:.2f}</code>
+月均價: <code>{ma_20:.2f}</code>
+振幅: <code>{amplitude:.2f}%</code>
+
+📊 <a href='{chart_link}'>點我看技術線圖</a>"""
+                
+                alerts.append(alert_msg)
             
     if alerts:
-        send_telegram("🚨 <b>盤中大戶監控 (新波段發動)</b>\n━━━━━━━━━━━━━━\n" + "\n\n".join(alerts))
+        # 只取前 15 檔，避免 Telegram 字數過長報錯
+        top_alerts = alerts[:15]
+        send_telegram("🚨 <b>GPT REAL TIME TRACKER</b>\n━━━━━━━━━━━━━━\n" + "\n\n━━━━━━━━━━━━━━\n".join(top_alerts))
+        print(f"✅ 成功發送 {len(top_alerts)} 檔股票戰報！")
     else:
-        print("目前無新波段起漲或深V的股票。")
+        print("😴 目前無起漲或V轉的股票。")
 
 if __name__ == '__main__':
     main()
