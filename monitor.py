@@ -299,8 +299,8 @@ def main():
                 # 停損直接綁定最深支撐 (支撐2)
                 stop_loss = support_2
                 
-                # 專屬籌碼K線連結 (手機點擊可喚醒 APP)
-                chart_link = f"https://www.cmoney.tw/finance/stock/{code}"
+                # 專屬籌碼K線連結 (正確路徑，附帶 f00025 參數)
+                chart_link = f"https://www.cmoney.tw/finance/{code}/f00025"
                 
                 # 組裝 HTML 專業戰報 (黃燈號 + 純文字標題)
                 alert_msg = f"""🟡 <b>{code} {name}</b>
