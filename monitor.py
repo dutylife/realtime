@@ -12,7 +12,7 @@ logging.getLogger('yfinance').setLevel(logging.CRITICAL)
 TOKEN = os.getenv('TELEGRAM_TOKEN')
 CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID', '').split(',')
 
-# 台股市值前500監控池 (已包含你原有的所有名單與 4540 全球傳動)
+# 台股市值前500監控池
 WATCH_STOCKS = {
     '1101': '台泥', '1102': '亞泥', '1103': '嘉泥', '1104': '環泥', '1108': '幸福',
     '1109': '信大', '1110': '東泥', '1201': '味全', '1203': '味王', '1210': '大成',
@@ -302,8 +302,8 @@ def main():
                 # 專屬籌碼K線連結 (手機點擊可喚醒 APP)
                 chart_link = f"https://www.cmoney.tw/finance/stock/{code}"
                 
-                # 組裝 HTML 專業戰報
-                alert_msg = f"""<b>{code} {name}</b>
+                # 組裝 HTML 專業戰報 (黃燈號 + 純文字標題)
+                alert_msg = f"""🟡 <b>{code} {name}</b>
 {strategy_title}
 {strategy_sub}
 浪高: <code>{percent_change:+.2f}%</code>
