@@ -262,19 +262,27 @@ def main():
             support_1 = (2 * pp) - yest_high
             support_2 = pp - (yest_high - yest_low)
         
-        # --- 動態分級門檻 ---
+        # --- 動態分級門檻 (金額與 % 數雙重動態調整) ---
         if current_price >= 300:
-            target_brk = 0.3; target_v = 0.15   
+            target_brk = 0.3; target_v = 0.15
+            target_drop = -1.0; target_rebound = 0.8  # 高價股：跌 1.0% 彈 0.8% 即可觸發
+            target_up = 1.0                           # 高價股：漲 1.0% 即視為發動
         elif current_price >= 100:
-            target_brk = 0.5; target_v = 0.25   
+            target_brk = 0.5; target_v = 0.25
+            target_drop = -1.2; target_rebound = 1.2
+            target_up = 1.2
         elif current_price >= 50:
-            target_brk = 0.8; target_v = 0.4    
+            target_brk = 0.8; target_v = 0.4
+            target_drop = -1.5; target_rebound = 1.5
+            target_up = 1.5
         else:
-            target_brk = 1.0; target_v = 0.5    
+            target_brk = 1.0; target_v = 0.5
+            target_drop = -2.0; target_rebound = 2.0  # 低價股：震幅大，需跌 2.0% 彈 2.0% 過濾雜訊
+            target_up = 2.0
 
-        # --- 策略觸發遮罩 ---
-        strat1_mask = (pcts >= 1.5) & (turnovers >= target_brk)
-        strat2_mask = (drops <= -1.5) & (rebounds >= 2.0) & (turnovers >= target_v)
+        # --- 策略觸發遮罩 (改吃動態 % 數參數) ---
+        strat1_mask = (pcts >= target_up) & (turnovers >= target_brk)
+        strat2_mask = (drops <= target_drop) & (rebounds >= target_rebound) & (turnovers >= target_v)
         
         strategy_1_now = bool(strat1_mask.iloc[-1])
         strategy_2_now = bool(strat2_mask.iloc[-1])
