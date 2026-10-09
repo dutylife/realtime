@@ -3,6 +3,8 @@ import requests
 import pandas as pd
 import yfinance as yf
 import warnings
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 warnings.filterwarnings("ignore")
 
 # 隱藏 yfinance 煩人的提示訊息
@@ -163,7 +165,62 @@ def send_telegram(message):
         except Exception:
             pass
 
+TAIPEI = ZoneInfo("Asia/Taipei")
+
+
+def is_trading_session():
+    """使用證交所官方年度休市表，資料異常時不推播。"""
+    now = datetime.now(TAIPEI)
+    today = now.date()
+    if today.weekday() >= 5:
+        print(f"🛑 {today} 週末休市，略過推播。")
+        return False
+    if not ((now.hour == 9) or (10 <= now.hour <= 12) or
+            (now.hour == 13 and now.minute <= 35)):
+        print(f"🛑 台灣時間 {now:%H:%M} 不在盤中監控時段，略過推播。")
+        return False
+
+    year_roc = today.year - 1911
+    url = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule"
+    try:
+        response = requests.get(url, params={"response": "json", "queryYear": year_roc}, timeout=12)
+        response.raise_for_status()
+        calendar = response.json()
+        rows = calendar.get("data")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("證交所休市表為空")
+        # 先確認回傳的年度，避免查詢參數被忽略時使用錯誤年度
+        title = str(calendar.get("title", ""))
+        if str(year_roc) not in title:
+            raise ValueError(f"證交所休市表年度不符：{title}")
+        for row in rows:
+            if len(row) < 2 or str(row[0]) != today.isoformat():
+                continue
+            event = str(row[1])
+            # 「最後交易日」「開始交易日」雖出現在行事曆，仍是交易日
+            if "交易日" not in event:
+                print(f"🛑 證交所休市：{today} {event}，不掃描、不推播。")
+                return False
+        print(f"✅ 證交所行事曆確認 {today} 為交易日。")
+        return True
+    except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+        print(f"⚠️ 無法可靠確認今日是否開市：{exc}；安全停止，不推播。")
+        return False
+
+
+def localize_intraday_index(df):
+    """將 Yahoo 分鐘線統一為台灣時區，避免 UTC 日期誤判。"""
+    df = df.copy()
+    if df.index.tz is None:
+        df.index = df.index.tz_localize(TAIPEI)
+    else:
+        df.index = df.index.tz_convert(TAIPEI)
+    return df
+
+
 def main():
+    if not is_trading_session():
+        return
     print("🚀 啟動雙核掃描 (新增日K、月線與支撐壓力計算)...")
     
     tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
@@ -206,9 +263,18 @@ def main():
         if df.empty: 
             continue
             
-        today_date = df.index[-1].date()
+        df = localize_intraday_index(df)
+        today_date = datetime.now(TAIPEI).date()
+        # 不使用前一交易日資料冒充今天的盤中訊號
         today_df = df[df.index.date == today_date]
         past_df = df[df.index.date < today_date]
+        if today_df.empty:
+            continue
+        # 盤中資料必須夠新鮮，避免 Yahoo 暫停更新時重發舊訊號
+        last_bar_time = today_df.index[-1].to_pydatetime()
+        data_age = datetime.now(TAIPEI) - last_bar_time
+        if data_age > timedelta(minutes=10) or data_age < timedelta(minutes=-2):
+            continue
         
         if today_df.empty: continue
             
