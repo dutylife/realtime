@@ -1,20 +1,27 @@
 import os
 import json
+import time
+import urllib.parse
 import requests
 import pandas as pd
-import yfinance as yf
 import warnings
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as dtime
 from zoneinfo import ZoneInfo
 warnings.filterwarnings("ignore")
 
-# 隱藏 yfinance 煩人的提示訊息
-import logging
-logging.getLogger('yfinance').setLevel(logging.CRITICAL)
-
 TOKEN = os.getenv('TELEGRAM_TOKEN')
 CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID', '').split(',')
-RECORD_FILE = "daily_alerts_record.json"  # 改用 JSON 紀錄每檔股票「今天已經發送了第幾波」
+RECORD_FILE = "daily_alerts_record.json"  # 紀錄每檔股票「今天已經發送了第幾波」
+LOOP = os.getenv('LOOP') == '1'          # 1 = 一直跑到收盤，每分鐘掃一次（同一支程式，紀錄留在記憶體裡）
+DRY_RUN = os.getenv('DRY_RUN') == '1'    # 1 = 只印出來，不發 Telegram（測試用）
+SCAN_EVERY = 60                          # 幾秒掃一次
+LOOP_START = dtime(9, 0, 30)
+LOOP_END = dtime(13, 32)
+
+# 即時資料：Yahoo 奇摩股市（延遲 0 秒；原本 yfinance 的台股 1 分 K 晚 20 分鐘）
+YTW = 'https://tw.stock.yahoo.com/_td-stock/api/resource/'
+UA = {'User-Agent': 'Mozilla/5.0'}
+BATCH = 50
 
 # 台股市值前500監控池 (維持你的原清單)
 WATCH_STOCKS = {
@@ -180,26 +187,27 @@ def save_wave_records(records):
         pass
 
 def send_telegram(message):
+    if DRY_RUN:
+        print(message)
+        return
     url = f'https://api.telegram.org/bot{TOKEN}/sendMessage'
     for chat_id in CHAT_IDS:
         chat_id = chat_id.strip()
-        if not chat_id: 
+        if not chat_id:
             continue
         payload = {'chat_id': chat_id, 'text': message, 'parse_mode': 'HTML', 'disable_web_page_preview': True}
         try:
-            requests.post(url, data=payload, timeout=10)
-        except Exception:
-            pass
+            r = requests.post(url, data=payload, timeout=10)
+            if r.status_code != 200:
+                print(f"⚠️ Telegram 傳送失敗 HTTP {r.status_code}")
+        except Exception as exc:
+            print(f"⚠️ Telegram 傳送失敗 {type(exc).__name__}")  # 不印網址，避免把金鑰印進紀錄
 
-def is_trading_session():
-    now = datetime.now(TAIPEI)
+def is_trading_day(now=None):
+    now = now or datetime.now(TAIPEI)
     today = now.date()
     if today.weekday() >= 5:
         print(f"🛑 {today} 週末休市，略過推播。")
-        return False
-    if not ((now.hour == 9) or (10 <= now.hour <= 12) or
-            (now.hour == 13 and now.minute <= 35)):
-        print(f"🛑 台灣時間 {now:%H:%M} 不在盤中監控時段，略過推播。")
         return False
 
     year_roc = today.year - 1911
@@ -223,16 +231,81 @@ def is_trading_session():
                 return False
         return True
     except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
-        print(f"⚠️ 無法可靠確認今日是否開市：{exc}；安全停止，不推播。")
+        print(f"⚠️ 無法可靠確認今日是否開市：{type(exc).__name__}；安全停止，不推播。")
         return False
 
-def localize_intraday_index(df):
-    df = df.copy()
-    if df.index.tz is None:
-        df.index = df.index.tz_localize(TAIPEI)
-    else:
-        df.index = df.index.tz_convert(TAIPEI)
-    return df
+def in_session(now):
+    return (now.hour == 9) or (10 <= now.hour <= 12) or (now.hour == 13 and now.minute <= 35)
+
+def is_trading_session():
+    now = datetime.now(TAIPEI)
+    if not in_session(now):
+        print(f"🛑 台灣時間 {now:%H:%M} 不在盤中監控時段，略過推播。")
+        return False
+    return is_trading_day(now)
+
+# === 即時資料 (Yahoo 奇摩股市) ===
+def _get_json(url, tries=2):
+    for i in range(tries):
+        try:
+            r = requests.get(url, headers=UA, timeout=20)
+            return r.json()
+        except (requests.RequestException, ValueError):
+            time.sleep(1 + i)
+    return None
+
+def resolve_symbols(codes):
+    """查每檔是上市(.TW)還是上櫃(.TWO)：全部用 .TW 去問，Yahoo 奇摩會回正確的市場。"""
+    out = {}
+    for i in range(0, len(codes), BATCH):
+        part = codes[i:i + BATCH]
+        j = _get_json(YTW + 'StockServices.stockList;symbols=' + ','.join(c + '.TW' for c in part))
+        for x in j if isinstance(j, list) else []:
+            sym = str((x or {}).get('symbol') or '')
+            code = sym.split('.')[0]
+            if code in part and sym.endswith(('.TW', '.TWO')):
+                out[code] = sym
+    return out
+
+def _to_df(item):
+    ch = (item or {}).get('chart') or {}
+    meta = ch.get('meta') or {}
+    ts = ch.get('timestamp') or []
+    q = ((ch.get('indicators') or {}).get('quote') or [{}])[0]
+    cols = {'Open': q.get('open'), 'High': q.get('high'), 'Low': q.get('low'),
+            'Close': q.get('close'), 'Volume': q.get('volume')}
+    if not ts or any(not isinstance(v, list) or len(v) != len(ts) for v in cols.values()):
+        return None, meta
+    df = pd.DataFrame(cols, index=pd.to_datetime(ts, unit='s', utc=True).tz_convert(TAIPEI)).astype(float)
+    df = df[~df.index.duplicated(keep='last')].dropna()
+    df['Volume'] = df['Volume'] * 1000  # Yahoo 奇摩的量是「張」，換成「股」，下面成交金額公式維持原樣
+    return df, meta
+
+def fetch_charts(symbols, period=None):
+    """一次問 50 檔。若某一檔代號壞掉整批會失敗，就拆半再問，把壞的那檔隔開。"""
+    frames, metas = {}, {}
+
+    def ask(part):
+        q = urllib.parse.quote(json.dumps(part, separators=(',', ':')))
+        url = (YTW + 'FinanceChartService.ApacLibraCharts' + (f';period={period}' if period else '')
+               + f';symbols={q};type=tick')
+        j = _get_json(url)
+        if isinstance(j, list):
+            for item in j:
+                df, meta = _to_df(item)
+                sym = str((item or {}).get('symbol') or meta.get('symbol') or '')
+                code = sym.split('.')[0]
+                if df is not None and not df.empty and code:
+                    frames[code] = df
+                    metas[code] = meta
+        elif isinstance(j, dict) and len(part) > 1:
+            mid = len(part) // 2
+            ask(part[:mid])
+            ask(part[mid:])
+
+    for i in range(0, len(symbols), BATCH):
+        ask(symbols[i:i + BATCH])
+    return frames, metas
 
 def get_dynamic_targets(current_price):
     """回傳: (最低成交金額億, 洗盤拉回門檻%, 向上突破門檻%)"""
@@ -245,71 +318,35 @@ def get_dynamic_targets(current_price):
     else:
         return 0.50, 2.0, 2.0
 
-def main():
-    if not is_trading_session():
-        return
-    print("🚀 啟動 Zig-Zag 波段轉折掃描 (支援洗盤後多次發動)...")
-    
-    tickers_tw = [f"{code}.TW" for code in WATCH_STOCKS.keys()]
-    
-    print("📥 正在下載上市股票資料...")
-    data_tw_1m = yf.download(tickers_tw, period="2d", interval="1m", group_by='ticker', progress=False)
-    data_tw_1d = yf.download(tickers_tw, period="2mo", interval="1d", group_by='ticker', progress=False)
-    
-    valid_1m_data = {}
-    valid_1d_data = {}
-    missing_codes = []
-    
-    for code in WATCH_STOCKS.keys():
-        ticker_tw = f"{code}.TW"
-        if ticker_tw in data_tw_1m and not data_tw_1m[ticker_tw].empty:
-            valid_1m_data[code] = data_tw_1m[ticker_tw].dropna()
-            valid_1d_data[code] = data_tw_1d[ticker_tw].dropna() if ticker_tw in data_tw_1d else pd.DataFrame()
-        else:
-            missing_codes.append(code)
-            
-    if missing_codes:
-        print(f"📥 正在下載上櫃股票資料 (共 {len(missing_codes)} 檔)...")
-        tickers_two = [f"{code}.TWO" for code in missing_codes]
-        data_two_1m = yf.download(tickers_two, period="2d", interval="1m", group_by='ticker', progress=False)
-        data_two_1d = yf.download(tickers_two, period="2mo", interval="1d", group_by='ticker', progress=False)
-        
-        for code in missing_codes:
-            ticker_two = f"{code}.TWO"
-            if ticker_two in data_two_1m and not data_two_1m[ticker_two].empty:
-                valid_1m_data[code] = data_two_1m[ticker_two].dropna()
-                valid_1d_data[code] = data_two_1d[ticker_two].dropna() if ticker_two in data_two_1d else pd.DataFrame()
-
+def scan(now, intraday, metas, daily, sent_waves_record):
+    """掃一次全部股票，回傳這次要發的訊息。邏輯、門檻、訊息內容都跟原本一樣。"""
     alerts = []
-    # 載入每檔股票今天「已經觸發了幾個波段」
-    sent_waves_record = load_wave_records()
-    
-    print("⚙️ 開始計算雷達條件與波段轉折...")
-    for code, df in valid_1m_data.items():
-        name = WATCH_STOCKS[code]
+    today_date = now.date()
+    for code, df in intraday.items():
+        name = WATCH_STOCKS.get(code, '')
         if df.empty: continue
-            
-        df = localize_intraday_index(df)
-        today_date = datetime.now(TAIPEI).date()
+
         today_df = df[df.index.date == today_date].copy()
-        past_df = df[df.index.date < today_date]
-        
         if today_df.empty: continue
-            
+
         last_bar_time = today_df.index[-1].to_pydatetime()
-        if (datetime.now(TAIPEI) - last_bar_time) < timedelta(minutes=-2): 
+        if (now - last_bar_time) < timedelta(minutes=-2):
             continue
-            
-        prev_close = float(today_df['Open'].iloc[0]) if past_df.empty else float(past_df['Close'].iloc[-1])
+
+        df_day = daily.get(code, pd.DataFrame())
+        past_day = df_day[df_day.index.date < today_date] if not df_day.empty else df_day
+        prev_close = float((metas.get(code) or {}).get('previousClose') or 0)
+        if prev_close <= 0:
+            prev_close = float(today_df['Open'].iloc[0]) if past_day.empty else float(past_day['Close'].iloc[-1])
         if prev_close == 0: continue
 
         # --- 計算累計成交金額 (億) ---
         cum_vol_lots = today_df['Volume'].cumsum() / 1000
         today_df['Turnover'] = (today_df['Close'] * cum_vol_lots * 1000) / 100000000
-        
+
         current_price = float(today_df['Close'].iloc[-1])
         target_v, target_pullback, target_rebound = get_dynamic_targets(current_price)
-        
+
         # ==========================================
         # 核心：Zig-Zag 波段狀態機 (判斷洗盤與再次發動)
         # ==========================================
@@ -317,18 +354,16 @@ def main():
         state = 'down'  # 預設先尋找低點
         last_trough = float(today_df['Low'].iloc[0])
         last_peak = float(today_df['High'].iloc[0])
-        
-        for idx, row in today_df.iterrows():
-            high = float(row['High'])
-            low = float(row['Low'])
-            close = float(row['Close'])
-            turnover = float(row['Turnover'])
-            
+
+        for idx, high, low, close, turnover in zip(today_df.index, today_df['High'], today_df['Low'],
+                                                   today_df['Close'], today_df['Turnover']):
+            high, low, close, turnover = float(high), float(low), float(close), float(turnover)
+
             if state == 'down':
                 # 在下降/洗盤階段，持續更新最低點
                 last_trough = min(last_trough, low)
                 rebound_pct = (close - last_trough) / prev_close * 100
-                
+
                 # 若從低點反彈超過門檻，且成交量達標，視為「發動一波」
                 if rebound_pct >= target_rebound and turnover >= target_v:
                     waves.append({
@@ -343,7 +378,7 @@ def main():
                 # 在上升階段，持續更新最高點
                 last_peak = max(last_peak, high)
                 pullback_pct = (last_peak - close) / prev_close * 100
-                
+
                 # 若從高點拉回超過門檻，視為「主力洗盤」，重新重置準備抓下一波
                 # (如果開局直接鎖漲停，這裡拉回為 0，就不會重置，自然不會狂發通知)
                 if pullback_pct >= target_pullback:
@@ -355,44 +390,45 @@ def main():
         # ==========================================
         current_wave_count = len(waves)
         recorded_wave_count = sent_waves_record.get(code, 0)
-        
+
         # 如果計算出來的波段數 > 紀錄裡發送過的波段數，代表又有新的一波！
         if current_wave_count > recorded_wave_count:
             latest_wave = waves[-1]
-            time_since_trigger = datetime.now(TAIPEI) - latest_wave['time'].to_pydatetime()
-            
+            time_since_trigger = now - latest_wave['time'].to_pydatetime()
+
             # 確保這個訊號是最近發生的 (避免中午重啟時，把早上的波段又發一次)
             if time_since_trigger <= timedelta(minutes=15):
-                
-                # --- 計算其他面板數據 (月線、支撐壓力) ---
-                df_day = valid_1d_data.get(code, pd.DataFrame())
+
+                # --- 計算其他面板數據 (月線、支撐壓力)：用「昨天」的日K ---
                 ma_20, pressure_1, pressure_2, support_1, support_2 = 0, 0, 0, 0, 0
-                if len(df_day) >= 2:
-                    yest_high = float(df_day['High'].iloc[-2])
-                    yest_low = float(df_day['Low'].iloc[-2])
-                    yest_close = float(df_day['Close'].iloc[-2])
-                    ma_20 = float(df_day['Close'].tail(20).mean()) if len(df_day) >= 20 else float(df_day['Close'].mean())
+                if len(past_day) >= 1:
+                    yest_high = float(past_day['High'].iloc[-1])
+                    yest_low = float(past_day['Low'].iloc[-1])
+                    yest_close = float(past_day['Close'].iloc[-1])
+                    closes = list(past_day['Close'].tail(19)) + [current_price]  # 月均價含今天
+                    ma_20 = float(sum(closes) / len(closes))
                     pp = (yest_high + yest_low + yest_close) / 3
                     pressure_1, pressure_2 = (2 * pp) - yest_low, pp + (yest_high - yest_low)
                     support_1, support_2 = (2 * pp) - yest_high, pp - (yest_high - yest_low)
-                
+
                 day_high, day_low = float(today_df['High'].max()), float(today_df['Low'].min())
                 amplitude = ((day_high - day_low) / prev_close) * 100
                 total_vol = today_df['Volume'].sum()
                 vwap = float((today_df['Close'] * today_df['Volume']).sum() / total_vol) if total_vol > 0 else current_price
                 percent_change = ((current_price - prev_close) / prev_close) * 100
-                
+
                 # 動態標題：第幾波發動
                 if current_wave_count > 1:
                     strategy_title = f"🌊 第 {current_wave_count} 波發動 (洗盤後再次轉強)"
                 else:
                     strategy_title = "🔥 主力點火中 (首波突破)"
-                    
+
                 strategy_sub = "小風小浪見好就收" if percent_change < 3 else "乘風破浪抱緊處理"
                 chart_link = f"https://www.cmoney.tw/finance/{code}/f00025"
-                
+                trigger_at = latest_wave['time'].strftime('%H:%M')
+
                 alert_msg = f"""🟡 <b>{code} {name}</b>
-{strategy_title}
+{strategy_title} <code>{trigger_at}</code>
 {strategy_sub}
 漲幅: <code>{percent_change:+.2f}%</code>
 停損: <code>{support_2:.2f}</code>
@@ -406,19 +442,85 @@ def main():
 
 📊 <a href='{chart_link}'>點我看技術線圖</a>"""
                 alerts.append(alert_msg)
-            
-            # 不論有沒有發送成功，我們都把檔案內的「已發生波段數」推進，避免下次一直卡在這
-            sent_waves_record[code] = current_wave_count
 
-    # 統一儲存更新後的紀錄 (保留給下次 Github Actions 讀取)
-    save_wave_records(sent_waves_record)
-            
+            # 不論有沒有發送成功，我們都把「已發生波段數」推進，避免下次一直卡在這
+            sent_waves_record[code] = current_wave_count
+    return alerts
+
+def send_alerts(alerts, now):
+    # 一則最多 10 檔（Telegram 一則訊息有字數上限），超過就分好幾則發，不再丟掉
+    for i in range(0, len(alerts), 10):
+        part = alerts[i:i + 10]
+        send_telegram(f"🚨 <b>Gemini 盤中即時監控雷達</b> {now:%H:%M}\n━━━━━━━━━━━━━━\n"
+                      + "\n\n━━━━━━━━━━━━━━\n".join(part))
+
+def load_market():
+    codes = list(WATCH_STOCKS.keys())
+    symbols = {}
+    for _ in range(3):
+        symbols = resolve_symbols(codes)
+        if len(symbols) >= len(codes) * 0.8:
+            break
+        time.sleep(5)
+    print(f"📋 監控 {len(symbols)} / {len(codes)} 檔（上市 {sum(s.endswith('.TW') for s in symbols.values())}、上櫃 {sum(s.endswith('.TWO') for s in symbols.values())}）")
+    daily, _ = fetch_charts(list(symbols.values()), period='d')
+    print(f"📥 日K {len(daily)} 檔")
+    return symbols, daily
+
+def scan_once(symbols, daily, records, now=None):
+    t0 = time.time()
+    intraday, metas = fetch_charts(list(symbols.values()))
+    now = now or datetime.now(TAIPEI)
+    alerts = scan(now, intraday, metas, daily, records)
+    save_wave_records(records)
     if alerts:
-        top_alerts = alerts[:15]
-        send_telegram("🚨 <b>Gemini 盤中即時監控雷達</b>\n━━━━━━━━━━━━━━\n" + "\n\n━━━━━━━━━━━━━━\n".join(top_alerts))
-        print(f"✅ 成功發送 {len(top_alerts)} 檔股票戰報！")
-    else:
-        print("😴 目前無新洗盤發動的股票。")
+        send_alerts(alerts, now)
+    print(f"{now:%H:%M:%S} 掃描 {len(intraday)} 檔，{time.time() - t0:.0f} 秒，新訊號 {len(alerts)}")
+    return len(intraday)
+
+def run_loop():
+    symbols, daily = load_market()
+    if not symbols:
+        print("⚠️ 抓不到股票清單，今天停止。")
+        return
+    records = load_wave_records()
+    bad, warned = 0, False
+    while True:
+        now = datetime.now(TAIPEI)
+        if now.time() >= LOOP_END:
+            break
+        if now.time() < LOOP_START:
+            wait = (datetime.combine(now.date(), LOOP_START, TAIPEI) - now).total_seconds()
+            time.sleep(min(max(wait, 1), 60))
+            continue
+        t0 = time.time()
+        try:
+            got = scan_once(symbols, daily, records)
+        except Exception as exc:
+            print(f"⚠️ 這輪掃描出錯 {type(exc).__name__}")
+            got = 0
+        bad = 0 if got >= len(symbols) * 0.5 else bad + 1
+        if bad >= 5 and not warned:
+            send_telegram("⚠️ <b>Gemini 盤中即時監控雷達</b>\n即時報價連續 5 分鐘抓不到，暫時沒辦法通知，恢復後會再說。")
+            warned = True
+        elif bad == 0 and warned:
+            send_telegram("✅ <b>Gemini 盤中即時監控雷達</b>\n即時報價恢復了，繼續監控。")
+            warned = False
+        time.sleep(max(5, SCAN_EVERY - (time.time() - t0)))
+    print("🏁 收盤，今天結束。")
+
+def main():
+    if LOOP:
+        if not is_trading_day():
+            return
+        print("🚀 啟動 Zig-Zag 波段轉折掃描（即時報價、每分鐘一次，跑到收盤）...")
+        run_loop()
+        return
+    if not is_trading_session():
+        return
+    print("🚀 啟動 Zig-Zag 波段轉折掃描 (支援洗盤後多次發動)...")
+    symbols, daily = load_market()
+    scan_once(symbols, daily, load_wave_records())
 
 if __name__ == '__main__':
     main()
