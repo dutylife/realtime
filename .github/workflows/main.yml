@@ -8,8 +8,13 @@ on:
     # （已經在跑的話會排隊，等收盤後開跑、發現收盤了就馬上結束）
     - cron: '5 1 * * 1-5'
 
-  # 保留手動執行的按鈕，方便你隨時測試
+  # 保留手動執行的按鈕，方便你隨時測試（勾「只發測試訊息」就只會發一則訊息確認設定）
   workflow_dispatch:
+    inputs:
+      test:
+        description: '只發測試訊息'
+        type: boolean
+        default: false
 
 concurrency:
   group: realtime-radar
@@ -51,4 +56,5 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           LOOP: '1'
+          TEST_MSG: ${{ inputs.test && '1' || '0' }}
         run: python -u monitor.py

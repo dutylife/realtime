@@ -14,6 +14,8 @@ CHAT_IDS = os.getenv('TELEGRAM_CHAT_ID', '').split(',')
 RECORD_FILE = "daily_alerts_record.json"  # 紀錄每檔股票「今天已經發送了第幾波」
 LOOP = os.getenv('LOOP') == '1'          # 1 = 一直跑到收盤，每分鐘掃一次（同一支程式，紀錄留在記憶體裡）
 DRY_RUN = os.getenv('DRY_RUN') == '1'    # 1 = 只印出來，不發 Telegram（測試用）
+TEST_MSG = os.getenv('TEST_MSG') == '1'  # 1 = 只發一則測試訊息，確認 Telegram 設定正常
+FIRST_WAVE_ONLY = True                   # True = 每檔一天只通知「首波」一次（12/10 選A）
 SCAN_EVERY = 60                          # 幾秒掃一次
 LOOP_START = dtime(9, 0, 30)
 LOOP_END = dtime(13, 32)
@@ -396,8 +398,11 @@ def scan(now, intraday, metas, daily, sent_waves_record):
             latest_wave = waves[-1]
             time_since_trigger = now - latest_wave['time'].to_pydatetime()
 
+            # 每檔一天只通知一次：今天已經算過波段的，後面的第 2、3 波都不發
+            first_time = recorded_wave_count == 0
+
             # 確保這個訊號是最近發生的 (避免中午重啟時，把早上的波段又發一次)
-            if time_since_trigger <= timedelta(minutes=15):
+            if time_since_trigger <= timedelta(minutes=15) and (first_time or not FIRST_WAVE_ONLY):
 
                 # --- 計算其他面板數據 (月線、支撐壓力)：用「昨天」的日K ---
                 ma_20, pressure_1, pressure_2, support_1, support_2 = 0, 0, 0, 0, 0
@@ -479,6 +484,9 @@ def scan_once(symbols, daily, records, now=None):
     return len(intraday)
 
 def run_loop():
+    if datetime.now(TAIPEI).time() >= LOOP_END:
+        print("🏁 已經收盤，今天不用再跑。")
+        return
     symbols, daily = load_market()
     if not symbols:
         print("⚠️ 抓不到股票清單，今天停止。")
@@ -510,6 +518,10 @@ def run_loop():
     print("🏁 收盤，今天結束。")
 
 def main():
+    if TEST_MSG:
+        send_telegram("✅ <b>Gemini 盤中即時監控雷達</b>\n測試訊息：設定正常。\n交易日 09:00 起每分鐘掃一次（即時報價），每檔一天只通知首波一次。")
+        print("📨 已發測試訊息")
+        return
     if LOOP:
         if not is_trading_day():
             return
