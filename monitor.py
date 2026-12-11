@@ -233,8 +233,10 @@ def is_trading_day(now=None):
                 return False
         return True
     except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
-        print(f"⚠️ 無法可靠確認今日是否開市：{type(exc).__name__}；安全停止，不推播。")
-        return False
+        # 12/11：證交所休市表讀不到就整天停掉，雷達一整天都沒跑。
+        # 改成「不確定」：照常開始，看今天到底有沒有成交，09:30 還沒有任何成交才當作休市。
+        print(f"⚠️ 證交所休市表讀不到（{type(exc).__name__}）：改看今天有沒有成交來判斷。")
+        return None
 
 def in_session(now):
     return (now.hour == 9) or (10 <= now.hour <= 12) or (now.hour == 13 and now.minute <= 35)
@@ -244,7 +246,7 @@ def is_trading_session():
     if not in_session(now):
         print(f"🛑 台灣時間 {now:%H:%M} 不在盤中監控時段，略過推播。")
         return False
-    return is_trading_day(now)
+    return is_trading_day(now) is not False
 
 # === 即時資料 (Yahoo 奇摩股市) ===
 def _get_json(url, tries=2):
@@ -472,10 +474,12 @@ def load_market():
     print(f"📥 日K {len(daily)} 檔")
     return symbols, daily
 
-def scan_once(symbols, daily, records, now=None):
+def scan_once(symbols, daily, records, now=None, info=None):
     t0 = time.time()
     intraday, metas = fetch_charts(list(symbols.values()))
     now = now or datetime.now(TAIPEI)
+    if info is not None:
+        info['today'] = sum(1 for d in intraday.values() if len(d) and d.index[-1].date() == now.date())
     alerts = scan(now, intraday, metas, daily, records)
     save_wave_records(records)
     if alerts:
@@ -493,6 +497,7 @@ def run_loop():
         return
     records = load_wave_records()
     bad, warned = 0, False
+    traded = False
     while True:
         now = datetime.now(TAIPEI)
         if now.time() >= LOOP_END:
@@ -502,11 +507,17 @@ def run_loop():
             time.sleep(min(max(wait, 1), 60))
             continue
         t0 = time.time()
+        info = {}
         try:
-            got = scan_once(symbols, daily, records)
+            got = scan_once(symbols, daily, records, info=info)
         except Exception as exc:
             print(f"⚠️ 這輪掃描出錯 {type(exc).__name__}")
             got = 0
+        if info.get('today'):
+            traded = True
+        elif not traded and now.time() >= dtime(9, 30) and got >= len(symbols) * 0.5:
+            print("🛑 到 09:30 都沒有任何今天的成交，判定今天休市，結束。")
+            break
         bad = 0 if got >= len(symbols) * 0.5 else bad + 1
         if bad >= 5 and not warned:
             send_telegram("⚠️ <b>Gemini 盤中即時監控雷達</b>\n即時報價連續 5 分鐘抓不到，暫時沒辦法通知，恢復後會再說。")
@@ -523,7 +534,7 @@ def main():
         print("📨 已發測試訊息")
         return
     if LOOP:
-        if not is_trading_day():
+        if is_trading_day() is False:
             return
         print("🚀 啟動 Zig-Zag 波段轉折掃描（即時報價、每分鐘一次，跑到收盤）...")
         run_loop()
