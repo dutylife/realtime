@@ -458,7 +458,7 @@ def send_alerts(alerts, now):
     # 一則最多 10 檔（Telegram 一則訊息有字數上限），超過就分好幾則發，不再丟掉
     for i in range(0, len(alerts), 10):
         part = alerts[i:i + 10]
-        send_telegram(f"🚨 <b>Gemini 盤中即時監控雷達</b> {now:%H:%M}\n━━━━━━━━━━━━━━\n"
+        send_telegram(f"📡 <b>Claude 盤中哨兵</b> {now:%H:%M}\n━━━━━━━━━━━━━━\n"
                       + "\n\n━━━━━━━━━━━━━━\n".join(part))
 
 def load_market():
@@ -520,17 +520,17 @@ def run_loop():
             break
         bad = 0 if got >= len(symbols) * 0.5 else bad + 1
         if bad >= 5 and not warned:
-            send_telegram("⚠️ <b>Gemini 盤中即時監控雷達</b>\n即時報價連續 5 分鐘抓不到，暫時沒辦法通知，恢復後會再說。")
+            send_telegram("⚠️ <b>Claude 盤中哨兵</b>\n即時報價連續 5 分鐘抓不到，暫時沒辦法通知，恢復後會再說。")
             warned = True
         elif bad == 0 and warned:
-            send_telegram("✅ <b>Gemini 盤中即時監控雷達</b>\n即時報價恢復了，繼續監控。")
+            send_telegram("✅ <b>Claude 盤中哨兵</b>\n即時報價恢復了，繼續監控。")
             warned = False
         time.sleep(max(5, SCAN_EVERY - (time.time() - t0)))
     print("🏁 收盤，今天結束。")
 
 def main():
     if TEST_MSG:
-        send_telegram("✅ <b>Gemini 盤中即時監控雷達</b>\n測試訊息：設定正常。\n交易日 09:00 起每分鐘掃一次（即時報價），每檔一天只通知首波一次。")
+        send_telegram("✅ <b>Claude 盤中哨兵</b>\n測試訊息：設定正常。\n交易日 09:00 起每分鐘掃一次（即時報價），每檔一天只通知首波一次。")
         print("📨 已發測試訊息")
         return
     if LOOP:
